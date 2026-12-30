@@ -416,11 +416,25 @@ function monthlyCollection(pool, month){
   return { collected, due };
 }
 function filterPool(pool, filter){
-  return pool.filter(s =>
-    (!filter.class || s.class===filter.class) &&
-    (!filter.stream || s.stream===filter.stream) &&
-    (!filter.section || s.section===filter.section)
-  );
+  const q = String((filter && filter.search) || '').trim().toLowerCase();
+  const st = (filter && filter.status) || '';
+  const month = (filter && filter.month) || ui.feesMonth;
+  return pool.filter(s => {
+    if(filter.class && s.class!==filter.class) return false;
+    if(filter.stream && s.stream!==filter.stream) return false;
+    if(filter.section && s.section!==filter.section) return false;
+    if(q){
+      const hay = (String(s.name||'') + ' ' + String(s.contact||'') + ' ' + String(s.guardianName||'')).toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    if(st){
+      const rec = (s.fees||[]).find(f=>f.month===month);
+      if(st==='paid' && (!rec || rec.status!=='paid')) return false;
+      if(st==='partial' && (!rec || rec.status!=='partial')) return false;
+      if(st==='unpaid' && rec && rec.status==='paid') return false;
+    }
+    return true;
+  });
 }
 ui.feesMonth = monthStr();
 
@@ -932,11 +946,15 @@ function render(){
       : assignments.length + ' classes assigned: ' + assignments.map(assignmentLabel).join(', ');
   }
 
+  const instLogo = (state.institute && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(state.institute.logo||'')) ? state.institute.logo : '';
   app.innerHTML = `
     <header>
-      <div class="title-wrap">
-        <div class="title">${isCoaching() && state.institute && state.institute.name ? esc(state.institute.name) : 'Roll Book'}</div>
-        <div class="subtitle">${esc(subtitle)} · ${esc(new Date().toLocaleDateString(undefined,{weekday:'short', day:'numeric', month:'short'}))}</div>
+      <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+        ${instLogo ? `<img src="${instLogo}" alt="Logo" style="width:46px;height:46px;border-radius:12px;object-fit:cover;background:#fff;border:2px solid rgba(255,255,255,0.7);flex:none;">` : ''}
+        <div class="title-wrap">
+          <div class="title">${isCoaching() && state.institute && state.institute.name ? esc(state.institute.name) : 'Roll Book'}</div>
+          <div class="subtitle">${esc(subtitle)} · ${esc(new Date().toLocaleDateString(undefined,{weekday:'short', day:'numeric', month:'short'}))}</div>
+        </div>
       </div>
       <div class="right-controls">
         <button class="account-icon-btn" data-open-account="1" title="Account">${accountInitial()}</button>
@@ -1320,17 +1338,29 @@ function renderInstituteTab(){
 function renderInstituteOnboarding(){
   const inst = state.institute || { name:'', address:'', phone:'', principal:'', logo:'' };
   if(isCoaching()){
-    const wa = state.waSettings || { groupName:'', groupLink:'' };
+    const cf = state.coachingClassFees || {};
+    const fee11 = cf['11'] || state.coachingDefaultFee || '';
+    const fee12 = cf['12'] || state.coachingDefaultFee || '';
     return `
       <div class="auth-wrap">
         <div class="auth-card">
           <h1>Set up your coaching center</h1>
-          <div class="sub">Quick setup for your tuition / coaching center — Class &amp; Batch attendance, fees, PDF reports, and WhatsApp group messages.</div>
+          <div class="sub">Quick setup for your tuition / coaching center — Class 11 &amp; 12 attendance, separate fees, PDF reports, and WhatsApp receipts.</div>
+          <div class="photo-upload-row">
+            <img class="photo-preview square" src="${inst.logo || ''}" style="${inst.logo?'':'visibility:hidden;'}">
+            <div>
+              <label style="margin-bottom:4px;">Coaching logo (optional)</label>
+              <input type="file" accept="image/*" id="onb-logo-input">
+            </div>
+          </div>
           ${ui.authError ? `<div class="auth-error">${esc(ui.authError)}</div>` : ''}
           <div class="field"><label>Coaching / Tuition name</label><input id="onb-name" value="${esc(inst.name)}" placeholder="e.g. Sharma Maths Coaching"></div>
           <div class="field"><label>Owner / Tutor name</label><input id="onb-principal" value="${esc(inst.principal)}" placeholder="Your name"></div>
           <div class="field"><label>Phone number</label><input id="onb-phone" value="${esc(inst.phone)}" placeholder="Contact / WhatsApp number"></div>
-          <div class="field"><label>Default monthly fee per student ₹ (optional)</label><input type="number" id="onb-default-fee" value="${esc(state.coachingDefaultFee||'')}" min="0" placeholder="e.g. 1500"></div>
+          <div class="grid cols-2">
+            <div class="field"><label>Class 11 fee ₹ / month</label><input type="number" id="onb-fee-11" value="${esc(fee11)}" min="0" placeholder="e.g. 1500"></div>
+            <div class="field"><label>Class 12 fee ₹ / month</label><input type="number" id="onb-fee-12" value="${esc(fee12)}" min="0" placeholder="e.g. 2000"></div>
+          </div>
           <div class="field"><label>Address (optional)</label><input id="onb-address" value="${esc(inst.address)}" placeholder="Center address"></div>
           <div class="hint" style="margin:-4px 0 12px;">Classes <strong>11 &amp; 12</strong> with Batches <strong>A, B, C</strong> will be ready. You can set up separate <strong>WhatsApp groups for each batch</strong> under <strong>Auto Msg</strong>.</div>
           <button class="btn amber full" id="onb-continue">Continue to dashboard</button>
@@ -1384,8 +1414,12 @@ function attachInstituteOnboardingHandlers(){
         logo: (state.institute && state.institute.logo) || ''
       };
       if(isCoaching()){
-        const df = document.getElementById('onb-default-fee');
-        if(df && df.value !== '') state.coachingDefaultFee = parseFloat(df.value) || 0;
+        const f11 = document.getElementById('onb-fee-11');
+        const f12 = document.getElementById('onb-fee-12');
+        state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {}, {
+          '11': f11 && f11.value !== '' ? Math.max(0, parseFloat(f11.value)||0) : Number((state.coachingClassFees||{})['11'])||0,
+          '12': f12 && f12.value !== '' ? Math.max(0, parseFloat(f12.value)||0) : Number((state.coachingClassFees||{})['12'])||0
+        });
         state.waSettings = Object.assign(defaultWaSettings(), state.waSettings || {});
         if(!state.structure.sections || state.structure.sections.length<=1){
           state.structure.sections = ['A','B','C'];
@@ -1433,10 +1467,12 @@ function classFilterOptions(current){
 function renderFeesTab(){
   const assignments = currentAssignments();
   const basePool = assignments ? scopedPool() : state.students;
-  const list = assignments ? sortStudents(basePool) : sortStudents(filterPool(basePool, ui.feesFilter));
+  const f = Object.assign({ class:'', stream:'', section:'', search:'', status:'' }, ui.feesFilter || {});
   const month = ui.feesMonth;
+  const list = assignments ? sortStudents(filterPool(basePool, { search:f.search, status:f.status, month })) : sortStudents(filterPool(basePool, { ...f, month }));
   const totals = monthlyCollection(list, month);
-  const showStreamFilter = !assignments && !isCoaching() && (!ui.feesFilter.class || needsStream(ui.feesFilter.class));
+  const showStreamFilter = !assignments && !isCoaching() && (!f.class || needsStream(f.class));
+  const hasFilter = !!(f.class || f.section || f.search || f.status || f.stream);
 
   return `
     ${assignments ? `<div class="scope-banner">You manage: ${assignments.map(assignmentLabel).join(', ')}</div>` : ''}
@@ -1452,10 +1488,21 @@ function renderFeesTab(){
         <input type="month" id="fees-month" value="${esc(month)}">
         ${assignments && assignments.length>1 ? teacherGroupSelectOptions() : ''}
         ${!assignments ? `
-        <select id="fees-filter-class">${classFilterOptions(ui.feesFilter.class)}</select>
-        ${showStreamFilter ? `<select id="fees-filter-stream"><option value="">All streams</option>${STREAM_OPTIONS.map(v=>`<option value="${v}" ${ui.feesFilter.stream===v?'selected':''}>${v}</option>`).join('')}</select>` : ''}
-        <select id="fees-filter-section">${sectionFilterOptions(ui.feesFilter.section)}</select>
+        <select id="fees-filter-class">${classFilterOptions(f.class)}</select>
+        ${showStreamFilter ? `<select id="fees-filter-stream"><option value="">All streams</option>${STREAM_OPTIONS.map(v=>`<option value="${v}" ${f.stream===v?'selected':''}>${v}</option>`).join('')}</select>` : ''}
+        <select id="fees-filter-section">${sectionFilterOptions(f.section)}</select>
         ` : ''}
+        <select id="fees-filter-status">
+          <option value="">All status</option>
+          <option value="paid" ${f.status==='paid'?'selected':''}>Paid</option>
+          <option value="partial" ${f.status==='partial'?'selected':''}>Partial</option>
+          <option value="unpaid" ${f.status==='unpaid'?'selected':''}>Pending / Unpaid</option>
+        </select>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;">
+        <input type="search" id="fees-search" value="${esc(f.search||'')}" placeholder="Search student name or phone…" style="flex:1;min-width:180px;">
+        <button type="button" class="btn amber" id="fees-apply-filter">Apply filter</button>
+        ${hasFilter ? `<button type="button" class="btn secondary" id="fees-reset-filter">Clear</button>` : ''}
       </div>
       <div class="stat-row">
         <div class="stat"><div class="num" style="color:var(--green);">${money(totals.collected)}</div><div class="lbl">Collected — ${esc(formatMonth(month))}</div></div>
@@ -2270,14 +2317,43 @@ function attachHandlers(){
   });
 
   // ---- Fees tab ----
+  const syncFeesDraft = () => {
+    const mEl = document.getElementById('fees-month');
+    const cEl = document.getElementById('fees-filter-class');
+    const stEl = document.getElementById('fees-filter-stream');
+    const secEl = document.getElementById('fees-filter-section');
+    const fstatEl = document.getElementById('fees-filter-status');
+    const qEl = document.getElementById('fees-search');
+    if(mEl && mEl.value) ui.feesMonth = mEl.value;
+    if(cEl) ui.feesFilter.class = cEl.value;
+    if(stEl) ui.feesFilter.stream = stEl.value;
+    if(secEl) ui.feesFilter.section = secEl.value;
+    if(fstatEl) ui.feesFilter.status = fstatEl.value;
+    if(qEl) ui.feesFilter.search = qEl.value.trim();
+  };
   const feesMonthEl = document.getElementById('fees-month');
-  if(feesMonthEl) feesMonthEl.addEventListener('change', e=>{ if(e.target.value){ ui.feesMonth = e.target.value; render(); } });
+  if(feesMonthEl) feesMonthEl.addEventListener('change', ()=>{ syncFeesDraft(); render(); });
   const feesFilterClass = document.getElementById('fees-filter-class');
-  if(feesFilterClass) feesFilterClass.addEventListener('change', e=>{ ui.feesFilter.class = e.target.value; ui.feesFilter.stream=''; render(); });
+  if(feesFilterClass) feesFilterClass.addEventListener('change', ()=>{ syncFeesDraft(); ui.feesFilter.stream=''; render(); });
   const feesFilterStream = document.getElementById('fees-filter-stream');
-  if(feesFilterStream) feesFilterStream.addEventListener('change', e=>{ ui.feesFilter.stream = e.target.value; render(); });
+  if(feesFilterStream) feesFilterStream.addEventListener('change', ()=>{ syncFeesDraft(); render(); });
   const feesFilterSection = document.getElementById('fees-filter-section');
-  if(feesFilterSection) feesFilterSection.addEventListener('change', e=>{ ui.feesFilter.section = e.target.value; render(); });
+  if(feesFilterSection) feesFilterSection.addEventListener('change', ()=>{ syncFeesDraft(); render(); });
+  const feesFilterStatus = document.getElementById('fees-filter-status');
+  if(feesFilterStatus) feesFilterStatus.addEventListener('change', ()=>{ syncFeesDraft(); render(); });
+  const feesSearchEl = document.getElementById('fees-search');
+  if(feesSearchEl){
+    feesSearchEl.addEventListener('keydown', e=>{
+      if(e.key === 'Enter'){ syncFeesDraft(); render(); }
+    });
+  }
+  const feesApplyBtn = document.getElementById('fees-apply-filter');
+  if(feesApplyBtn) feesApplyBtn.addEventListener('click', ()=>{ syncFeesDraft(); render(); });
+  const feesResetBtn = document.getElementById('fees-reset-filter');
+  if(feesResetBtn) feesResetBtn.addEventListener('click', ()=>{
+    ui.feesFilter = { class:'', stream:'', section:'', search:'', status:'' };
+    render();
+  });
 
   document.querySelectorAll('[data-quick-fee]').forEach(el=>{
     el.addEventListener('click', ()=>{
@@ -2562,6 +2638,7 @@ const baseApply = applyRemoteState;
 applyRemoteState = d => {
   baseApply(d);
   state.feeReceipts ||= [];
+  state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {});
   state.waSettings = Object.assign(defaultWaSettings(), state.waSettings || {});
   state.waSettings.batchGroups = Object.assign({ A:{ name:'', link:'' }, B:{ name:'', link:'' }, C:{ name:'', link:'' } }, state.waSettings.batchGroups || {});
   if(state.orgType === 'coaching' && state.auto && state.auto.daily !== false){
@@ -2577,6 +2654,7 @@ registerAdmin = async (u,p) => {
     if(state.orgType === 'coaching'){
       state.structure.sections = ['A','B','C'];
       state.feeReceipts = [];
+      state.coachingClassFees = { '11':0, '12':0 };
       state.waSettings = defaultWaSettings();
       state.auto = { daily:false, absent:true, fees:true, absentDays:3, dueDay:10, feeAfter:10 };
     }
@@ -3564,16 +3642,20 @@ function shortMonthLabel(ym){
   return d.toLocaleDateString('en-US', { month:'short', year:'2-digit' });
 }
 function copyTextQuiet(text){
+  const fallbackCopy = () => {
+    try{
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      const ok = document.execCommand('copy'); ta.remove();
+      return ok;
+    }catch(e){ return false; }
+  };
   if(navigator.clipboard && navigator.clipboard.writeText){
-    return navigator.clipboard.writeText(text).then(()=>true).catch(()=>false);
+    return navigator.clipboard.writeText(text).then(()=>true).catch(()=>fallbackCopy());
   }
-  try{
-    const ta = document.createElement('textarea');
-    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    const ok = document.execCommand('copy'); ta.remove();
-    return Promise.resolve(ok);
-  }catch(e){ return Promise.resolve(false); }
+  return Promise.resolve(fallbackCopy());
 }
 function isReceiptFullySent(r){
   if(r.groupSent !== undefined || r.personalSent !== undefined){
@@ -3705,7 +3787,7 @@ function renderWaModal(){
   const bg = getBatchGroup(rec.batch || '');
   const gName = rec.groupName || bg.name || batchLabel(rec.batch);
   const gLink = safeHttpUrl(rec.groupLink || bg.link || '');
-  const waShareUrl = 'https://wa.me/?text=' + encodeURIComponent(rec.text);
+  const waShareUrl = 'https://api.whatsapp.com/send?text=' + encodeURIComponent(rec.text);
   const waDirectUrl = rec.phone ? 'https://wa.me/' + rec.phone + '?text=' + encodeURIComponent(rec.text) : '';
   const allDone = isReceiptFullySent(rec);
   return `
@@ -3735,8 +3817,9 @@ function renderWaModal(){
               <strong style="font-size:.84rem;">2. ${esc(gName)}</strong>
               <span class="wa-status ${rec.groupSent?'sent':(rec.groupError?'failed':'pending')}">${rec.groupSent ? '✓ Sent' : (rec.groupError?'Failed':'Pending')}</span>
             </div>
-            <a class="btn teal full" target="_blank" rel="noopener" href="${waShareUrl}" data-wa-mark-part="${esc(rec.id)}::group">Send to ${esc(gName)}</a>
-            ${gLink ? `<a class="btn secondary full" style="margin-top:6px;" target="_blank" rel="noopener" href="${esc(gLink)}">Open saved group link</a>` : `<div class="hint" style="margin-top:6px;">Tip: Save ${esc(batchLabel(rec.batch))}'s invite link under <strong>Auto Msg</strong>.</div>`}
+            <a class="btn teal full" target="_blank" rel="noopener" href="${waShareUrl}" data-wa-mark-part="${esc(rec.id)}::group">Send to ${esc(gName)} (text ready)</a>
+            ${gLink ? `<a class="btn secondary full" style="margin-top:6px;" target="_blank" rel="noopener" href="${esc(gLink)}" data-wa-open-group-link="${esc(rec.id)}">Copy text &amp; open group link</a>` : `<div class="hint" style="margin-top:6px;">Tip: Save ${esc(batchLabel(rec.batch))}'s invite link under <strong>Auto Msg</strong>.</div>`}
+            <div class="hint" style="margin-top:6px;">WhatsApp blocks pre-filled text on <code>chat.whatsapp.com</code> invite links. Tap <strong>Send to ${esc(gName)}</strong> to open WhatsApp with the message attached (pick the group &amp; send)${gLink ? ', or tap <strong>Copy text &amp; open group link</strong> and paste inside the group.' : '.'}</div>
           </div>
 
           <div style="display:flex;gap:8px;">
@@ -3755,27 +3838,37 @@ function renderWaModal(){
   `;
 }
 
-// ---------- Estimated Fees Collection Helper ----------
+// ---------- Estimated Fees Collection Helper (Separate Class 11 & 12 Rates) ----------
+function coachingRateForClass(cls){
+  const cf = state.coachingClassFees || {};
+  const specific = Number(cf[String(cls)]);
+  if(specific > 0) return specific;
+  return Number(state.coachingDefaultFee) || 0;
+}
 function estimatedFeeStats(pool, month){
   const list = pool || [];
   let collected = 0, estimatedTotal = 0, paidCount = 0, partialCount = 0, pendingCount = 0;
-  const defaultFee = Number(state.coachingDefaultFee) || 0;
   let knownSum = 0, knownCnt = 0;
   list.forEach(s => {
     const rec = (s.fees||[]).find(f=>f.month===month);
-    const rate = Number(s.monthlyFee) > 0 ? Number(s.monthlyFee) : (rec && Number(rec.amount) > 0 ? Number(rec.amount) : 0);
+    const rate = Number(s.monthlyFee) > 0
+      ? Number(s.monthlyFee)
+      : (coachingRateForClass(s.class) > 0 ? coachingRateForClass(s.class) : (rec && Number(rec.amount) > 0 ? Number(rec.amount) : 0));
     if(rate > 0){ knownSum += rate; knownCnt++; }
   });
-  const fallbackRate = defaultFee > 0 ? defaultFee : (knownCnt > 0 ? Math.round(knownSum / knownCnt) : 0);
+  const avgFallback = knownCnt > 0 ? Math.round(knownSum / knownCnt) : 0;
 
   list.forEach(s => {
     const rec = (s.fees||[]).find(f=>f.month===month);
     const latestFee = (s.fees||[]).slice().sort((a,b)=>b.month.localeCompare(a.month)).find(f=>Number(f.amount)>0);
+    const classRate = coachingRateForClass(s.class);
     const est = Number(s.monthlyFee) > 0
       ? Number(s.monthlyFee)
-      : (rec && Number(rec.amount) > 0
-        ? Number(rec.amount)
-        : (latestFee ? Number(latestFee.amount) : fallbackRate));
+      : (classRate > 0
+        ? classRate
+        : (rec && Number(rec.amount) > 0
+          ? Number(rec.amount)
+          : (latestFee ? Number(latestFee.amount) : avgFallback)));
     estimatedTotal += est;
 
     if(rec){
@@ -3790,7 +3883,7 @@ function estimatedFeeStats(pool, month){
     }
   });
   const pct = estimatedTotal > 0 ? Math.min(100, Math.round((collected / estimatedTotal) * 100)) : (list.length > 0 ? Math.round((paidCount / list.length) * 100) : 0);
-  return { totalStudents: list.length, collected, estimatedTotal, pct, paidCount, partialCount, pendingCount, fallbackRate, hasAnyEstimate: estimatedTotal > 0 };
+  return { totalStudents: list.length, collected, estimatedTotal, pct, paidCount, partialCount, pendingCount, fallbackRate: avgFallback, hasAnyEstimate: estimatedTotal > 0 };
 }
 
 // ---------- Clean Coaching Dashboard ----------
@@ -3798,7 +3891,11 @@ function renderCoachingDashboard(){
   const pool = state.students.filter(s => ['11','12'].includes(s.class) || isCoaching());
   const today = todayStr();
   const dashMonth = ui.dashFeeMonth || monthStr();
-  const fe = estimatedFeeStats(pool, dashMonth);
+  const feAll = estimatedFeeStats(pool, dashMonth);
+  const fe11 = estimatedFeeStats(state.students.filter(s=>s.class==='11'), dashMonth);
+  const fe12 = estimatedFeeStats(state.students.filter(s=>s.class==='12'), dashMonth);
+  const r11 = coachingRateForClass('11');
+  const r12 = coachingRateForClass('12');
   const batches = allCoachingBatches();
   const attPdfCls = ui.dashAttPdfClass || '';
   const attPdfBatch = ui.dashAttPdfBatch || '';
@@ -3842,6 +3939,23 @@ function renderCoachingDashboard(){
     `;
   };
 
+  const renderClassFeeBlock = (cls, fe, rate, grad) => `
+    <div class="pdf-section" style="margin-bottom:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <h3 style="margin:0;">Class ${cls} Fees ${rate > 0 ? `<span class="batch-meta">(${money(rate)} / student)</span>` : ''}</h3>
+        <strong style="font-size:1.05rem;color:${fe.pct>=80?'var(--green)':(fe.pct>=50?'#C9820C':'var(--coral)')};">${fe.pct}%</strong>
+      </div>
+      <div class="sstat" style="margin-bottom:8px;">
+        <div class="donut" style="width:74px;height:74px;background:conic-gradient(${fe.pct>=80?'#1FBF75':(fe.pct>=50?'#FFB238':'#FF5D73')} ${fe.pct*3.6}deg,var(--paper-dim) 0)"><span style="width:54px;height:54px;font-size:.86rem;">${fe.pct}%</span></div>
+        <div style="flex:1;min-width:140px;">
+          <div style="font-size:1rem;font-weight:800;color:var(--ink);">${money(fe.collected)} <span class="hint" style="font-weight:600;">out of ${fe.hasAnyEstimate ? money(fe.estimatedTotal) : 'set fee below'}</span></div>
+          <div style="font-size:.78rem;color:var(--ink-soft);margin-top:2px;">${fe.paidCount} of ${fe.totalStudents} student${fe.totalStudents===1?'':'s'} paid${fe.partialCount ? ' · ' + fe.partialCount + ' partial' : ''} · ${fe.pendingCount} pending</div>
+        </div>
+      </div>
+      <div class="track"><i style="width:${fe.collected>0 ? Math.max(4, fe.pct) : 0}%;background:${grad}"></i></div>
+    </div>
+  `;
+
   const batchSelectOpts = cur => `<option value="">All Batches</option>` + batches.map(b=>`<option value="${esc(b)}" ${cur===b?'selected':''}>${esc(batchLabel(b))}</option>`).join('');
   const clsSelectOpts = cur => `<option value="">All (11 &amp; 12)</option><option value="11" ${cur==='11'?'selected':''}>Class 11</option><option value="12" ${cur==='12'?'selected':''}>Class 12</option>`;
 
@@ -3852,8 +3966,8 @@ function renderCoachingDashboard(){
         <div class="lbl">Total students (Class 11 &amp; 12)</div>
       </div>
       <div style="text-align:right;">
-        <div class="num" style="font-size:2rem;">${fe.pct}%</div>
-        <div class="lbl">Fees collected · ${esc(formatMonth(dashMonth))}</div>
+        <div class="num" style="font-size:2rem;">${feAll.pct}%</div>
+        <div class="lbl">${money(feAll.collected)} / ${money(feAll.estimatedTotal)} · ${esc(formatMonth(dashMonth))}</div>
       </div>
     </div>
 
@@ -3865,30 +3979,18 @@ function renderCoachingDashboard(){
     </div>
 
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-        <h2 style="margin-bottom:0;">💰 Fees Collection % (Estimated)</h2>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+        <h2 style="margin-bottom:0;">💰 Fees Collection % (11 &amp; 12 Separate)</h2>
         <input type="month" id="dash-fee-month" value="${esc(dashMonth)}" style="width:auto;padding:7px 10px;font-size:.82rem;">
       </div>
-      <div class="sstat" style="margin-bottom:12px;">
-        <div class="donut" style="background:conic-gradient(var(--green) ${fe.pct*3.6}deg,var(--paper-dim) 0)"><span>${fe.pct}%</span></div>
-        <div style="flex:1;min-width:140px;">
-          <div style="font-size:1.05rem;font-weight:800;color:var(--ink);">${money(fe.collected)} <span class="hint" style="font-weight:600;">/ ${fe.hasAnyEstimate ? money(fe.estimatedTotal) + ' est.' : 'set fee below'}</span></div>
-          <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-            <span class="pill present">${fe.paidCount} paid</span>
-            ${fe.partialCount ? `<span class="pill leave">${fe.partialCount} partial</span>` : ''}
-            <span class="pill absent">${fe.pendingCount} pending</span>
-          </div>
-        </div>
+      ${renderClassFeeBlock('11', fe11, r11, 'linear-gradient(90deg,#0EAE9E,#1FBF75)')}
+      ${renderClassFeeBlock('12', fe12, r12, 'linear-gradient(90deg,#5B4FE9,#8b5cf6)')}
+      <div class="grid cols-2" style="margin-top:10px;">
+        <div class="field" style="margin-bottom:0;"><label>Class 11 fee ₹ / student</label><input type="number" id="dash-fee-11" min="0" value="${esc(r11||'')}" placeholder="e.g. 1500"></div>
+        <div class="field" style="margin-bottom:0;"><label>Class 12 fee ₹ / student</label><input type="number" id="dash-fee-12" min="0" value="${esc(r12||'')}" placeholder="e.g. 2000"></div>
       </div>
-      <div class="track" style="margin-bottom:12px;"><i style="width:${Math.max(fe.collected>0?4:0, fe.pct)}%;background:linear-gradient(90deg,#0EAE9E,#1FBF75)"></i></div>
-      <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
-        <div class="field" style="flex:1;min-width:160px;margin-bottom:0;">
-          <label>Default est. monthly fee / student (₹)</label>
-          <input type="number" id="dash-default-fee" min="0" value="${esc(state.coachingDefaultFee||'')}" placeholder="e.g. 1500">
-        </div>
-        <button type="button" class="btn secondary small" id="dash-save-default-fee" style="height:42px;">Update estimate</button>
-      </div>
-      <div class="hint" style="margin-top:6px;">Uses each student's own monthly fee first, or falls back to this default estimate (${fe.fallbackRate ? money(fe.fallbackRate) + '/student' : 'not set yet'}).</div>
+      <button type="button" class="btn secondary full" id="dash-save-class-fees" style="margin-top:8px;">Update Class 11 &amp; 12 Fees</button>
+      <div class="hint" style="margin-top:6px;">Each student uses their own monthly fee if set, otherwise uses their Class 11 or Class 12 rate above.</div>
     </div>
 
     <div class="card">
@@ -3960,7 +4062,7 @@ renderFeeQuickModal = function(){
         </div>
 
         <div class="grid cols-2">
-          <div class="field"><label>${ef.months.length>1 ? (ef.amtMode==='per'?'Amount per month (₹)':'Total amount (₹)') : 'Amount (₹)'}</label><input type="number" id="qf-amount" value="${ef.amount!=='' && ef.amount!==undefined ? esc(ef.amount) : esc(s.monthlyFee||state.coachingDefaultFee||'')}" min="0" placeholder="e.g. 1500"></div>
+          <div class="field"><label>${ef.months.length>1 ? (ef.amtMode==='per'?'Amount per month (₹)':'Total amount (₹)') : 'Amount (₹)'}</label><input type="number" id="qf-amount" value="${ef.amount!=='' && ef.amount!==undefined ? esc(ef.amount) : esc(s.monthlyFee||coachingRateForClass(s.class)||'')}" min="0" placeholder="e.g. 1500"></div>
           <div class="field"><label>Status</label>
             <select id="qf-status">
               <option value="paid" ${ef.status==='paid'?'selected':''}>Paid</option>
@@ -4059,14 +4161,26 @@ function renderCoachingAutoMsg(){
   const attOutbox = outbox().filter(r=>!r.left);
   return `
     <div class="card">
-      <h2>💬 Fee Receipt WhatsApp Setup</h2>
+      <h2>💬 Coaching Setup &amp; Fee Receipt WhatsApp</h2>
       <div class="info-note">Every time a student pays fees, <strong>two WhatsApp messages</strong> are prepared automatically:<br>1) One to the student's <strong>personal number</strong><br>2) One to that student's <strong>batch group</strong> (Batch A → Group A, Batch B → Group B, etc.)</div>
+      <div class="photo-upload-row" style="margin-top:8px;">
+        <img class="photo-preview square" src="${inst.logo || ''}" onerror="this.style.visibility='hidden'" style="${inst.logo?'':'visibility:hidden;'}">
+        <div style="flex:1;min-width:0;">
+          <label style="margin-bottom:4px;">Coaching logo (shown in header &amp; PDFs)</label>
+          <input type="file" accept="image/*" id="c-logo-input">
+          ${inst.logo ? `<button type="button" class="btn danger small" id="c-logo-clear" style="margin-top:6px;">Remove logo</button>` : ''}
+        </div>
+      </div>
       <div class="sw" style="background:linear-gradient(135deg,#25D366,#0EAE9E);margin-top:0;margin-bottom:12px;">
         <span class="swi">🧾</span>
         <span><b>Auto Fee Receipt (Personal + Group)</b><small>Triggers whenever fees are recorded</small></span>
         <button type="button" class="tog ${cfg.autoFeeMsg!==false?'on':''}" id="wa-auto-toggle" aria-label="Auto fee message"></button>
       </div>
       <div class="field"><label>Coaching center name</label><input data-d="cName" value="${val('cName', inst.name||'')}" placeholder="e.g. Sharma Maths Coaching"></div>
+      <div class="grid cols-2">
+        <div class="field"><label>Class 11 monthly fee (₹)</label><input type="number" min="0" data-d="cFee11" value="${val('cFee11', coachingRateForClass('11')||'')}" placeholder="e.g. 1500"></div>
+        <div class="field"><label>Class 12 monthly fee (₹)</label><input type="number" min="0" data-d="cFee12" value="${val('cFee12', coachingRateForClass('12')||'')}" placeholder="e.g. 2000"></div>
+      </div>
       <div class="field">
         <label>Fee message template</label>
         <textarea data-d="waTemplate" id="wa-tpl-input" rows="2">${val('waTemplate', cfg.template || DEFAULT_FEE_TPL)}</textarea>
@@ -4170,16 +4284,26 @@ function drawPdfHeader(doc, title, subtitle){
   const inst = state.institute || {};
   doc.setFillColor(91, 79, 233);
   doc.rect(0, 0, doc.internal.pageSize.getWidth(), 28, 'F');
+  let textX = 14;
+  if(inst.logo && /^data:image\/(png|jpeg|jpg);base64,/i.test(inst.logo)){
+    try{
+      const fmt = /image\/png/i.test(inst.logo) ? 'PNG' : 'JPEG';
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(12, 4, 20, 20, 2.5, 2.5, 'F');
+      doc.addImage(inst.logo, fmt, 13, 5, 18, 18);
+      textX = 36;
+    }catch(e){}
+  }
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
-  doc.text(pdfClean(inst.name || (isCoaching() ? 'Tuition / Coaching Center' : 'Roll Book')), 14, 12);
+  doc.text(pdfClean(inst.name || (isCoaching() ? 'Tuition / Coaching Center' : 'Roll Book')), textX, 12);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
-  doc.text(pdfClean(title), 14, 19);
+  doc.text(pdfClean(title), textX, 19);
   doc.setFontSize(8.5);
   const meta = [subtitle, 'Generated: ' + todayStr(), inst.phone ? 'Ph: ' + inst.phone : ''].filter(Boolean).join('  |  ');
-  doc.text(pdfClean(meta), 14, 24.5);
+  doc.text(pdfClean(meta), textX, 24.5);
   doc.setTextColor(34, 37, 74);
   return 36;
 }
@@ -4479,17 +4603,31 @@ render = () => {
         await saveState(true); render();
       }catch(e){}
     };
-    app.querySelectorAll('[data-wa-mark-part]').forEach(el=>el.onclick = ()=>setTimeout(async ()=>{
+    app.querySelectorAll('[data-wa-open-group-link]').forEach(el=>el.onclick = ()=>{
+      const r = (state.feeReceipts||[]).find(x=>x.id===el.dataset.waOpenGroupLink);
+      if(!r) return;
+      copyTextQuiet(r.text).then(ok=>{
+        showToast(ok ? 'Message copied! Paste & send in the group.' : 'Tap Copy text first, then paste in the group.');
+      });
+    });
+    app.querySelectorAll('[data-wa-mark-part]').forEach(el=>el.onclick = ()=>{
       const [rid, part] = el.dataset.waMarkPart.split('::');
       const r = (state.feeReceipts||[]).find(x=>x.id===rid);
       if(!r) return;
-      if(part === 'personal'){ r.personalSent = true; r.personalSentVia = 'whatsapp'; r.personalError = ''; }
-      if(part === 'group'){ r.groupSent = true; r.groupSentVia = 'whatsapp'; r.groupError = ''; }
-      r.sent = isReceiptFullySent(r);
-      if(r.sent) r.sentAt = nowIso();
-      await saveState(true);
-      render();
-    }, 700));
+      if(part === 'group'){
+        copyTextQuiet(r.text).then(ok=>{
+          if(ok) showToast('Message copied! Select the group in WhatsApp & send.');
+        });
+      }
+      setTimeout(async ()=>{
+        if(part === 'personal'){ r.personalSent = true; r.personalSentVia = 'whatsapp'; r.personalError = ''; }
+        if(part === 'group'){ r.groupSent = true; r.groupSentVia = 'whatsapp'; r.groupError = ''; }
+        r.sent = isReceiptFullySent(r);
+        if(r.sent) r.sentAt = nowIso();
+        await saveState(true);
+        render();
+      }, 700);
+    });
   }
 
   if(!ui.currentUser || ui.currentUser.role==='student' || ui.preview) return;
@@ -4521,7 +4659,7 @@ render = () => {
     ui.viewingStudentId = null;
     ui.editingFee = existing
       ? { studentId, month, months:[month], amount:existing.amount, amtMode:'total', status:existing.status, paidAmount:existing.paidAmount, sendWa:waCfg().autoFeeMsg!==false, isNew:false }
-      : { studentId, month, months:[month], amount:s.monthlyFee||state.coachingDefaultFee||'', amtMode:'total', status:'paid', paidAmount:s.monthlyFee||state.coachingDefaultFee||0, sendWa:waCfg().autoFeeMsg!==false, isNew:true };
+      : { studentId, month, months:[month], amount:s.monthlyFee||coachingRateForClass(s.class)||'', amtMode:'total', status:'paid', paidAmount:s.monthlyFee||coachingRateForClass(s.class)||0, sendWa:waCfg().autoFeeMsg!==false, isNew:true };
     render();
   });
 
@@ -4534,9 +4672,10 @@ render = () => {
   if(ui.tab === 'dashboard'){
     const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
     on('dash-fee-month', 'onchange', e=>{ if(e.target.value){ ui.dashFeeMonth = e.target.value; render(); } });
-    on('dash-save-default-fee', 'onclick', async ()=>{
-      const v = document.getElementById('dash-default-fee').value;
-      state.coachingDefaultFee = Math.max(0, parseFloat(v) || 0);
+    on('dash-save-class-fees', 'onclick', async ()=>{
+      const f11 = Math.max(0, parseFloat(document.getElementById('dash-fee-11').value) || 0);
+      const f12 = Math.max(0, parseFloat(document.getElementById('dash-fee-12').value) || 0);
+      state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {}, { '11':f11, '12':f12 });
       await saveState(false); render();
     });
     on('dash-att-pdf-class', 'onchange', e=>{ ui.dashAttPdfClass = e.target.value; });
@@ -4568,7 +4707,14 @@ render = () => {
         const [target, field, val] = b.dataset.qc.split('::');
         if(target==='students'){ ui.studentFilter[field] = val; if(field==='class') ui.studentFilter.stream=''; }
         if(target==='attendance'){ ui.attendanceFilter[field] = val; if(field==='class') ui.attendanceFilter.stream=''; }
-        if(target==='fees'){ ui.feesFilter[field] = val; if(field==='class') ui.feesFilter.stream=''; }
+        if(target==='fees'){
+          const qEl = document.getElementById('fees-search');
+          if(qEl) ui.feesFilter.search = qEl.value.trim();
+          const fstatEl = document.getElementById('fees-filter-status');
+          if(fstatEl) ui.feesFilter.status = fstatEl.value;
+          ui.feesFilter[field] = val;
+          if(field==='class') ui.feesFilter.stream='';
+        }
         render();
       });
     }
@@ -4599,7 +4745,7 @@ render = () => {
       const s = state.students.find(x=>x.id===studentId);
       const month = ui.feesMonth || monthStr();
       const existing = s ? (s.fees||[]).find(f=>f.month===month) : null;
-      const defAmt = (s && s.monthlyFee) ? s.monthlyFee : (state.coachingDefaultFee || '');
+      const defAmt = (s && s.monthlyFee) ? s.monthlyFee : (s ? (coachingRateForClass(s.class) || '') : '');
       ui.editingFee = existing
         ? { studentId, month, months:[month], amount:existing.amount, amtMode:'total', status:existing.status, paidAmount:existing.paidAmount, sendWa:waCfg().autoFeeMsg!==false, isNew:false }
         : { studentId, month, months:[month], amount:defAmt, amtMode:'total', status:'paid', paidAmount:defAmt||0, sendWa:waCfg().autoFeeMsg!==false, isNew:true };
@@ -4710,14 +4856,37 @@ render = () => {
       const c = waCfg(); c.autoFeeMsg = c.autoFeeMsg === false;
       state.waSettings = c; await saveState(true); render();
     };
+    const cLogoIn = document.getElementById('c-logo-input');
+    if(cLogoIn){
+      cLogoIn.onchange = e=>{
+        const file = e.target.files[0];
+        if(!file) return;
+        readAndResizeImage(file, 300, 0.75, async dataUrl=>{
+          state.institute = Object.assign({ name:'', address:'', phone:'', principal:'', logo:'' }, state.institute, { logo:dataUrl });
+          await saveState(false); render();
+        });
+      };
+    }
+    const cLogoClear = document.getElementById('c-logo-clear');
+    if(cLogoClear){
+      cLogoClear.onclick = async ()=>{
+        if(!confirm('Remove coaching logo?')) return;
+        state.institute = Object.assign({ name:'', address:'', phone:'', principal:'', logo:'' }, state.institute, { logo:'' });
+        await saveState(true); render();
+      };
+    }
     const saveWaBtn = document.getElementById('wa-settings-save');
     if(saveWaBtn) saveWaBtn.onclick = async ()=>{
       const cName = (ui.draft.cName ?? (state.institute||{}).name ?? '').trim();
       state.institute = Object.assign({ name:'', address:'', phone:'', principal:'', logo:'' }, state.institute, { name:cName });
+      const prevFees = state.coachingClassFees || { '11':0, '12':0 };
+      const f11 = ui.draft.cFee11 !== undefined ? Math.max(0, parseFloat(ui.draft.cFee11)||0) : (Number(prevFees['11'])||0);
+      const f12 = ui.draft.cFee12 !== undefined ? Math.max(0, parseFloat(ui.draft.cFee12)||0) : (Number(prevFees['12'])||0);
+      state.coachingClassFees = Object.assign({ '11':0, '12':0 }, prevFees, { '11':f11, '12':f12 });
       state.waSettings = Object.assign(waCfg(), {
         template: (ui.draft.waTemplate ?? waCfg().template ?? DEFAULT_FEE_TPL).trim() || DEFAULT_FEE_TPL
       });
-      delete ui.draft.cName; delete ui.draft.waTemplate;
+      delete ui.draft.cName; delete ui.draft.cFee11; delete ui.draft.cFee12; delete ui.draft.waTemplate;
       await saveState(false); render();
     };
 
