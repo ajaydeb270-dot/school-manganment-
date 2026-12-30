@@ -458,9 +458,10 @@ function readAndResizeImage(file, maxDim, quality, callback){
 function needsStream(cls){ return STREAM_CLASSES.includes(cls); }
 function isAdmin(){ return ui.currentUser && ui.currentUser.role === 'admin'; }
 function isTeacher(){ return ui.currentUser && ui.currentUser.role === 'teacher'; }
+function isCoaching(){ return state.orgType === 'coaching'; }
 
 function anyModalOpen(){
-  return !!(ui.editingStudent || ui.viewingStudentId || ui.editingTeacher || ui.editingFee);
+  return !!(ui.editingStudent || ui.viewingStudentId || ui.editingTeacher || ui.editingFee || ui.waModal);
 }
 
 async function loadState(){
@@ -776,6 +777,11 @@ function studentAttendancePct(studentId){
 }
 
 function groupLabel(s){
+  if(isCoaching()){
+    const b = String(s.section||'').trim();
+    const bLabel = /^batch\b/i.test(b) ? b : 'Batch ' + b;
+    return 'Class ' + s.class + (b ? ' — ' + bLabel : '');
+  }
   return 'Class ' + s.class + (s.stream ? ' ' + s.stream : '') + ' — ' + s.section;
 }
 
@@ -909,6 +915,9 @@ function render(){
 
   const assignments = currentAssignments();
   let subtitle = 'Classes, attendance and student records';
+  if(isCoaching()){
+    subtitle = (state.institute && state.institute.name ? state.institute.name + ' · ' : '') + 'Attendance, fees & WhatsApp alerts';
+  }
   if(assignments){
     subtitle = assignments.length === 1
       ? assignmentLabel(assignments[0])
@@ -918,7 +927,7 @@ function render(){
   app.innerHTML = `
     <header>
       <div class="title-wrap">
-        <div class="title">Roll Book</div>
+        <div class="title">${isCoaching() && state.institute && state.institute.name ? esc(state.institute.name) : 'Roll Book'}</div>
         <div class="subtitle">${esc(subtitle)} · ${esc(new Date().toLocaleDateString(undefined,{weekday:'short', day:'numeric', month:'short'}))}</div>
       </div>
       <div class="right-controls">
@@ -931,9 +940,9 @@ function render(){
       ${navBtn('students','Students')}
       ${navBtn('attendance','Attendance')}
       ${navBtn('fees','Fees')}
-      ${isAdmin() ? navBtn('teachers','Teachers') : ''}
-      ${isAdmin() ? navBtn('institute','Institute') : ''}
-      ${navBtn('stats','📊 Stats')}
+      ${isAdmin() && !isCoaching() ? navBtn('teachers','Teachers') : ''}
+      ${isAdmin() && !isCoaching() ? navBtn('institute','Institute') : ''}
+      ${!isCoaching() ? navBtn('stats','📊 Stats') : ''}
     </nav>
     <main>${renderTab()}</main>
     ${ui.toast ? `<div class="toast">${esc(ui.toast)}</div>` : ''}
@@ -959,7 +968,7 @@ function renderAccountModal(){
         <h2>Account</h2>
         <div class="biodata-view" style="margin-bottom:16px;">
           <div><div class="k">Username</div>${esc(u.username)}</div>
-          <div><div class="k">Role</div>${u.role==='admin'?'Admin':'Teacher'}</div>
+          <div><div class="k">Role</div>${u.role==='admin' ? (isCoaching() ? 'Tuition / Coaching Admin' : 'Admin') : 'Teacher'}</div>
         </div>
         <button class="btn secondary full" id="account-save-btn" style="margin-bottom:10px;">Save data now</button>
         <button class="btn danger full" data-logout="1">Log out</button>
@@ -1056,7 +1065,7 @@ function renderAuthScreen(){
           Teachers: ask your admin for a login.
         </div>` : `
         <div class="sub" style="text-align:center; margin-top:14px; margin-bottom:0;">
-          New school? <a data-auth-switch="register-admin" style="color:var(--primary); font-weight:700; text-decoration:underline;">Create one</a>
+          New school / coaching? <a data-auth-switch="register-admin" style="color:var(--primary); font-weight:700; text-decoration:underline;">Create one</a>
         </div>`}
       </div>
     </div>
@@ -1136,6 +1145,7 @@ function navBtn(id,label){
 }
 
 function renderTab(){
+  if(isCoaching() && !['dashboard','students','attendance','fees','msgs'].includes(ui.tab)) ui.tab = 'dashboard';
   if(isTeacher() && (ui.tab==='teachers' || ui.tab==='data' || ui.tab==='institute')) ui.tab = 'dashboard';
   if(ui.tab==='dashboard') return renderDashboard();
   if(ui.tab==='students') return renderStudents();
@@ -1197,9 +1207,20 @@ function renderDashboard(){
 
     ${!assignments ? `
     <div class="stat-row">
-      <div class="stat"><div class="num">${CLASS_LIST.length}</div><div class="lbl">Classes (1–12)</div></div>
-      <div class="stat"><div class="num">${state.structure.sections.length}</div><div class="lbl">Sections in use</div></div>
+      <div class="stat"><div class="num">${isCoaching() ? [...new Set(pool.map(s=>s.class))].length || 0 : CLASS_LIST.length}</div><div class="lbl">${isCoaching() ? 'Active classes' : 'Classes (1–12)'}</div></div>
+      <div class="stat"><div class="num">${state.structure.sections.length}</div><div class="lbl">${isCoaching() ? 'Batches' : 'Sections in use'}</div></div>
       <div class="stat"><div class="num">${todayStats.marked}</div><div class="lbl">Marked today</div></div>
+    </div>` : ''}
+
+    ${isCoaching() ? `
+    <div class="card">
+      <h2>Quick actions &amp; PDF records</h2>
+      <div class="grid cols-2">
+        <button class="btn" data-nav="attendance">✅ Mark Attendance</button>
+        <button class="btn amber" data-nav="fees">💰 Record Fees</button>
+        <button class="btn teal" data-dl-att-pdf="1">📄 Attendance PDF</button>
+        <button class="btn secondary" data-dl-fee-pdf="month">📄 Fees PDF</button>
+      </div>
     </div>` : ''}
 
     <div class="card">
@@ -1290,6 +1311,26 @@ function renderInstituteTab(){
 
 function renderInstituteOnboarding(){
   const inst = state.institute || { name:'', address:'', phone:'', principal:'', logo:'' };
+  if(isCoaching()){
+    const wa = state.waSettings || { groupName:'', groupLink:'' };
+    return `
+      <div class="auth-wrap">
+        <div class="auth-card">
+          <h1>Set up your coaching center</h1>
+          <div class="sub">Quick setup for your tuition / coaching center — Class &amp; Batch attendance, fees, PDF reports, and WhatsApp group messages.</div>
+          ${ui.authError ? `<div class="auth-error">${esc(ui.authError)}</div>` : ''}
+          <div class="field"><label>Coaching / Tuition name</label><input id="onb-name" value="${esc(inst.name)}" placeholder="e.g. Sharma Maths Coaching"></div>
+          <div class="field"><label>Owner / Tutor name</label><input id="onb-principal" value="${esc(inst.principal)}" placeholder="Your name"></div>
+          <div class="field"><label>Phone number</label><input id="onb-phone" value="${esc(inst.phone)}" placeholder="Contact / WhatsApp number"></div>
+          <div class="field"><label>Address (optional)</label><input id="onb-address" value="${esc(inst.address)}" placeholder="Center address"></div>
+          <div class="field"><label>WhatsApp Group name (optional)</label><input id="onb-wa-name" value="${esc(wa.groupName||'')}" placeholder="e.g. Class 11 &amp; 12 Fees Group"></div>
+          <div class="field"><label>WhatsApp Group invite link (optional)</label><input id="onb-wa-link" value="${esc(wa.groupLink||'')}" placeholder="https://chat.whatsapp.com/..."></div>
+          <div class="hint" style="margin:-4px 0 12px;">Default batches <strong>A, B, C</strong> will be ready. You can edit WhatsApp settings anytime under <strong>Auto Msg</strong>.</div>
+          <button class="btn amber full" id="onb-continue">Continue to dashboard</button>
+        </div>
+      </div>
+    `;
+  }
   return `
     <div class="auth-wrap">
       <div class="auth-card">
@@ -1335,6 +1376,20 @@ function attachInstituteOnboardingHandlers(){
         phone: document.getElementById('onb-phone').value.trim(),
         logo: (state.institute && state.institute.logo) || ''
       };
+      if(isCoaching()){
+        const wn = document.getElementById('onb-wa-name');
+        const wl = document.getElementById('onb-wa-link');
+        state.waSettings = Object.assign({
+          groupName:'', groupLink:'', autoFeeMsg:true,
+          template:'{student} fees of {amount} for the month of {months} has been received.'
+        }, state.waSettings, {
+          groupName: wn ? wn.value.trim() : '',
+          groupLink: wl ? wl.value.trim() : ''
+        });
+        if(!state.structure.sections || state.structure.sections.length<=1){
+          state.structure.sections = ['A','B','C'];
+        }
+      }
       continueBtn.disabled = true; continueBtn.textContent = 'Saving…';
       await saveState(true);
       ui.justCreatedAdmin = false;
@@ -1365,7 +1420,7 @@ function classOptions(current){
   return `<option value="">Select class</option>` + CLASS_LIST.map(c=>`<option value="${c}" ${current===c?'selected':''}>Class ${c}</option>`).join('');
 }
 function sectionFilterOptions(current){
-  return `<option value="">All sections</option>` + state.structure.sections.map(v=>`<option value="${esc(v)}" ${current===v?'selected':''}>${esc(v)}</option>`).join('');
+  return `<option value="">${isCoaching() ? 'All batches' : 'All sections'}</option>` + state.structure.sections.map(v=>`<option value="${esc(v)}" ${current===v?'selected':''}>${isCoaching() && !/^batch\b/i.test(v) ? 'Batch '+esc(v) : esc(v)}</option>`).join('');
 }
 function streamOptions(current){
   return `<option value="">Select stream</option>` + STREAM_OPTIONS.map(v=>`<option value="${v}" ${current===v?'selected':''}>${v}</option>`).join('');
@@ -1380,12 +1435,18 @@ function renderFeesTab(){
   const list = assignments ? sortStudents(basePool) : sortStudents(filterPool(basePool, ui.feesFilter));
   const month = ui.feesMonth;
   const totals = monthlyCollection(list, month);
-  const showStreamFilter = !assignments && (!ui.feesFilter.class || needsStream(ui.feesFilter.class));
+  const showStreamFilter = !assignments && !isCoaching() && (!ui.feesFilter.class || needsStream(ui.feesFilter.class));
 
   return `
     ${assignments ? `<div class="scope-banner">You manage: ${assignments.map(assignmentLabel).join(', ')}</div>` : ''}
     <div class="card">
-      <h2>Fees</h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <h2 style="margin-bottom:0;">Fees</h2>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn teal small" data-dl-fee-pdf="month">📄 Month PDF</button>
+          <button class="btn secondary small" data-dl-fee-pdf="all">📄 Full Fees PDF</button>
+        </div>
+      </div>
       <div class="filters">
         <input type="month" id="fees-month" value="${esc(month)}">
         ${assignments && assignments.length>1 ? teacherGroupSelectOptions() : ''}
@@ -1406,14 +1467,15 @@ function renderFeesTab(){
       ${list.length===0 ? `<div class="empty"><div class="big">💰</div>No students to show.</div>` : `
         <div class="table-wrap">
         <table>
-          <tr><th>Roll</th><th>Name</th><th>Class / Section</th><th>Amount</th><th>Status</th><th>Paid</th><th>Due</th><th></th></tr>
+          <tr><th>Roll</th><th>Name</th><th>${isCoaching() ? 'Class / Batch' : 'Class / Section'}</th><th>Amount</th><th>Status</th><th>Paid</th><th>Due</th><th></th></tr>
           ${list.map(s=>{
             const rec = (s.fees||[]).find(f=>f.month===month);
+            const clsLabel = isCoaching() ? groupLabel(s) : `${esc(s.class)}${s.stream?' · '+esc(s.stream):''} — ${esc(s.section)}`;
             if(!rec){
               return `<tr>
                 <td>${esc(s.rollNo)}</td>
                 <td><span class="name-cell">${nameThumb(s)}${esc(s.name)}</span></td>
-                <td>${esc(s.class)}${s.stream?' · '+esc(s.stream):''} — ${esc(s.section)}</td>
+                <td>${esc(clsLabel)}</td>
                 <td colspan="4"><span class="hint">No record for this month</span></td>
                 <td class="row-actions"><button data-quick-fee="${s.id}">+ Add</button></td>
               </tr>`;
@@ -1423,12 +1485,15 @@ function renderFeesTab(){
             return `<tr>
               <td>${esc(s.rollNo)}</td>
               <td><span class="name-cell">${nameThumb(s)}${esc(s.name)}</span></td>
-              <td>${esc(s.class)}${s.stream?' · '+esc(s.stream):''} — ${esc(s.section)}</td>
+              <td>${esc(clsLabel)}</td>
               <td>${money(rec.amount)}</td>
               <td><span class="pill ${feeStatusPillClass(rec.status)}">${feeStatusLabel(rec.status)}</span></td>
               <td>${money(paid)}</td>
               <td>${money(due)}</td>
-              <td class="row-actions"><button data-quick-fee="${s.id}">Edit</button></td>
+              <td class="row-actions">
+                ${(rec.status==='paid' || rec.status==='partial') ? `<button data-wa-fee="${s.id}::${esc(month)}" title="Send WhatsApp receipt">💬 WA</button>` : ''}
+                <button data-quick-fee="${s.id}">Edit</button>
+              </td>
             </tr>`;
           }).join('')}
         </table>
@@ -1471,7 +1536,7 @@ function renderFeeQuickModal(){
 function renderStudents(){
   const assignments = currentAssignments();
   const list = assignments ? sortStudents(scopedPool()) : filteredStudents(ui.studentFilter);
-  const showStreamFilter = !assignments && (!ui.studentFilter.class || needsStream(ui.studentFilter.class));
+  const showStreamFilter = !assignments && !isCoaching() && (!ui.studentFilter.class || needsStream(ui.studentFilter.class));
   return `
     ${assignments ? `<div class="scope-banner">You manage: ${assignments.map(assignmentLabel).join(', ')}</div>` : ''}
     <div class="card">
@@ -1489,7 +1554,7 @@ function renderStudents(){
       ${list.length===0 ? `<div class="empty"><div class="big">🎒</div>No students match. Try adding one.</div>` : `
         <div class="table-wrap">
         <table>
-          <tr><th>Roll</th><th>Name</th><th>Class</th><th>Section</th><th>Attend.</th><th>Fees</th><th></th></tr>
+          <tr><th>Roll</th><th>Name</th><th>Class</th><th>${isCoaching() ? 'Batch' : 'Section'}</th><th>Attend.</th><th>Fees</th><th></th></tr>
           ${list.map(s=>{
             const a = studentAttendancePct(s.id);
             const fs = feeSummary(s);
@@ -1497,8 +1562,8 @@ function renderStudents(){
             <tr>
               <td>${esc(s.rollNo)}</td>
               <td><span class="name-cell">${nameThumb(s)}${esc(s.name)}</span></td>
-              <td>${esc(s.class)}${s.stream?' · '+esc(s.stream):''}</td>
-              <td>${esc(s.section)}</td>
+              <td>${esc(s.class)}${!isCoaching() && s.stream?' · '+esc(s.stream):''}</td>
+              <td>${isCoaching() && !/^batch\b/i.test(s.section||'') ? 'Batch '+esc(s.section) : esc(s.section)}</td>
               <td>${a===null ? '<span class="pill unmarked">—</span>' : `<span class="attend-pct-badge ${pctBadgeClass(a.pct)}">${a.pct}%</span>`}</td>
               <td>${fs.unpaidCount>0 ? `<span class="pill absent">⚠ ${fs.unpaidCount} unpaid</span>` : (fs.partialCount>0 ? `<span class="pill leave">${fs.partialCount} partial</span>` : (fs.records>0 ? `<span class="pill present">Up to date</span>` : `<span class="pill unmarked">—</span>`))}</td>
               <td class="row-actions">
@@ -1520,12 +1585,15 @@ function renderAttendance(){
   const date = ui.attendanceDate;
   const rec = state.attendance[date] || {};
   const stats = attendanceStatsForDate(date, list);
-  const showStreamFilter = !assignments && ui.attendanceFilter.class && needsStream(ui.attendanceFilter.class);
+  const showStreamFilter = !assignments && !isCoaching() && ui.attendanceFilter.class && needsStream(ui.attendanceFilter.class);
 
   return `
     ${assignments ? `<div class="scope-banner">You manage: ${assignments.map(assignmentLabel).join(', ')}</div>` : ''}
     <div class="card">
-      <h2>Mark attendance</h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <h2 style="margin-bottom:0;">Mark attendance</h2>
+        <button class="btn teal small" data-dl-att-pdf="1">📄 Download PDF</button>
+      </div>
       <div class="filters">
         <input type="date" id="att-date" value="${date}">
         ${assignments && assignments.length>1 ? teacherGroupSelectOptions() : ''}
@@ -1615,13 +1683,81 @@ function renderFeeRow(f, i){
 function renderStudentModal(){
   const s = ui.editingStudent==='new' ? emptyStudent() : ui.editingStudent;
   const isNew = ui.editingStudent==='new';
-  const showStream = needsStream(s.class);
+  const showStream = !isCoaching() && needsStream(s.class);
   const subjects = state.structure.subjects;
   const selectedColor = s.color || COLOR_PALETTE[0];
   const assignments = currentAssignments();
   const lockScope = !!(assignments && assignments.length===1);
   const pickScope = !!(assignments && assignments.length>1);
   const currentAssignKey = pickScope ? assignmentKey({class:s.class, stream:s.stream, section:s.section}) : '';
+
+  if(isCoaching()){
+    const batches = [...new Set([...state.structure.sections, 'A', 'B', 'C'])];
+    return `
+      <div class="modal-bg" data-close-modal="1">
+        <div class="modal" onclick="event.stopPropagation()">
+          <h2>${isNew?'Add student':'Edit student'}</h2>
+
+          <div class="grid cols-2">
+            <div class="field"><label>Class</label><select id="f-class">${classOptions(s.class || '11')}</select></div>
+            <div class="field">
+              <label>Batch</label>
+              <input id="f-section" list="section-list" value="${esc(s.section)}" placeholder="e.g. A, B or C">
+              <datalist id="section-list">
+                ${batches.map(v=>`<option value="${esc(v)}">`).join('')}
+              </datalist>
+            </div>
+          </div>
+
+          <div class="field"><label>Student's name</label><input id="f-name" value="${esc(s.name)}" placeholder="Full name"></div>
+
+          <div class="grid cols-2">
+            <div class="field"><label>Roll no. (optional)</label><input id="f-roll" value="${esc(s.rollNo)}" placeholder="Auto if empty"></div>
+            <div class="field"><label>WhatsApp / Phone</label><input id="f-contact" value="${esc(s.contact)}" placeholder="10-digit number"></div>
+          </div>
+
+          <div class="grid cols-2">
+            <div class="field"><label>Parent name (optional)</label><input id="f-guardian" value="${esc(s.guardianName)}" placeholder="Parent / guardian"></div>
+            <div class="field"><label>Monthly fee ₹ (optional)</label><input type="number" id="f-monthly-fee" value="${esc(s.monthlyFee||'')}" min="0" placeholder="e.g. 1500"></div>
+          </div>
+
+          <label>Colour tag</label>
+          <div class="swatch-row">
+            ${COLOR_PALETTE.map(c=>`<button type="button" class="swatch ${selectedColor===c?'selected':''}" style="background:${c}" data-color="${c}">${selectedColor===c?'✓':''}</button>`).join('')}
+          </div>
+          <input type="hidden" id="f-color" value="${esc(selectedColor)}">
+
+          <h3 style="margin-top:6px;">Fees</h3>
+          <div id="fee-rows" style="margin-bottom:10px;">
+            ${feeDraft.length===0 ? '<span class="hint">No fee records yet — add one below or from the Fees tab.</span>' : feeDraft.map((f,i)=>renderFeeRow(f,i)).join('')}
+          </div>
+          <div class="assignment-add-row">
+            <div class="field"><label>Month</label><input type="month" id="fee-new-month" value="${monthStr()}"></div>
+            <div class="field"><label>Amount</label><input type="number" id="fee-new-amount" value="${esc(s.monthlyFee||'')}" placeholder="e.g. 1500" min="0"></div>
+            <div class="field"><label>Status</label>
+              <select id="fee-new-status">
+                <option value="paid">Paid</option>
+                <option value="partial">Partially paid</option>
+                <option value="unpaid" selected>Not paid</option>
+              </select>
+            </div>
+            <div class="field" id="fee-new-paidamount-field" style="display:none;"><label>Amount paid</label><input type="number" id="fee-new-paidamount" placeholder="e.g. 750" min="0"></div>
+            <button type="button" class="btn teal small" id="fee-add-btn">+ Add</button>
+          </div>
+
+          ${!isNew ? `<div class="timestamp" style="margin-top:8px;">Added ${formatTs(s.createdAt)}${s.updatedAt && s.updatedAt!==s.createdAt ? ' · Last updated '+formatTs(s.updatedAt) : ''}</div>` : ''}
+
+          <div class="modal-actions">
+            <div>${!isNew ? `<button class="btn danger" data-delete-student="${s.id}">Delete</button>` : ''}</div>
+            <div class="right-group">
+              <button class="btn secondary" data-close-modal="1">Cancel</button>
+              <button class="btn amber" data-save-student="${s.id||''}">Save</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   return `
     <div class="modal-bg" data-close-modal="1">
@@ -1737,24 +1873,31 @@ function renderStudentProfileModal(){
   if(!s) return '';
   const history = studentAttendanceHistory(s.id);
   const a = studentAttendancePct(s.id);
+  const coaching = isCoaching();
   return `
     <div class="modal-bg" data-close-modal="1">
       <div class="modal" onclick="event.stopPropagation()">
         <h2>${nameThumb(s)}${esc(s.name)}</h2>
         <div style="font-size:0.84rem; color:var(--ink-soft); margin-bottom:14px;">
-          Roll ${esc(s.rollNo)} · Class ${esc(s.class)}${s.stream?' · '+esc(s.stream):''} · Section ${esc(s.section)}
+          ${coaching
+            ? `Roll ${esc(s.rollNo)} · ${esc(groupLabel(s))}`
+            : `Roll ${esc(s.rollNo)} · Class ${esc(s.class)}${s.stream?' · '+esc(s.stream):''} · Section ${esc(s.section)}`}
         </div>
         <div style="margin-bottom:16px;">
           ${a===null ? `<span class="pill unmarked">No attendance yet</span>` : `<span class="attend-pct-badge ${pctBadgeClass(a.pct)}">${a.pct}% attendance — present ${a.present} of ${a.total} marked days</span>`}
         </div>
-        <h3>Biodata</h3>
+        <h3>${coaching ? 'Student details' : 'Biodata'}</h3>
         <div class="biodata-view" style="margin-bottom:10px;">
           <div><div class="k">Parent / guardian</div>${s.guardianName?esc(s.guardianName):'—'}</div>
-          <div><div class="k">Phone number</div>${s.contact?esc(s.contact):'—'}</div>
-          <div><div class="k">ID card no.</div>${s.idCardNo?esc(s.idCardNo):'—'}</div>
-          <div><div class="k">Date of birth</div>${s.dob?esc(s.dob):'—'}</div>
-          <div><div class="k">Gender</div>${s.gender?esc(s.gender):'—'}</div>
-          <div style="grid-column:1/-1;"><div class="k">Address</div>${s.address?esc(s.address):'—'}</div>
+          <div><div class="k">Phone / WhatsApp</div>${s.contact?esc(s.contact):'—'}</div>
+          ${coaching ? `
+            <div><div class="k">Monthly fee</div>${s.monthlyFee ? money(s.monthlyFee) : '—'}</div>
+          ` : `
+            <div><div class="k">ID card no.</div>${s.idCardNo?esc(s.idCardNo):'—'}</div>
+            <div><div class="k">Date of birth</div>${s.dob?esc(s.dob):'—'}</div>
+            <div><div class="k">Gender</div>${s.gender?esc(s.gender):'—'}</div>
+            <div style="grid-column:1/-1;"><div class="k">Address</div>${s.address?esc(s.address):'—'}</div>
+          `}
         </div>
         <div class="timestamp" style="margin-bottom:16px;">Added ${formatTs(s.createdAt)}${s.updatedAt && s.updatedAt!==s.createdAt ? ' · Last updated '+formatTs(s.updatedAt) : ''}</div>
         <h3>Fees</h3>
@@ -1767,6 +1910,7 @@ function renderStudentProfileModal(){
             ${fs.partialCount>0 ? `<span class="pill leave">${fs.partialCount} partial</span> ` : ''}
             ${fs.totalDue>0 ? `Total due: <strong style="color:var(--coral);">${money(fs.totalDue)}</strong>` : (fs.records>0 ? '<strong style="color:var(--green);">Fully paid</strong>' : 'No fee records yet.')}
           </p>
+          ${coaching ? `<button class="btn teal small" data-quick-fee-from-profile="${s.id}" style="margin-bottom:10px;">+ Record fee &amp; send WhatsApp</button>` : ''}
           ${sortedFees.length ? `
           <div class="table-wrap" style="margin-bottom:16px;">
           <table>
@@ -1776,10 +1920,11 @@ function renderStudentProfileModal(){
           </div>` : ''}
           `;
         })()}
+        ${!coaching ? `
         <h3>Subjects</h3>
         <div class="subject-tags" style="margin-bottom:16px;">
           ${(s.subjects && s.subjects.length) ? s.subjects.map(sub=>`<span class="subject-tag">${esc(sub)}</span>`).join('') : `<span style="font-size:0.85rem; color:var(--ink-soft);">No subjects recorded.</span>`}
-        </div>
+        </div>` : ''}
         <h3>Attendance history</h3>
         ${history.length===0 ? `<div class="empty" style="padding:16px;">No attendance recorded yet.</div>` : `
           <div class="table-wrap">
@@ -2074,26 +2219,36 @@ function attachHandlers(){
       }
 
       const subjectEls = document.querySelectorAll('.f-subject:checked');
+      const valOrEmpty = id => { const x = document.getElementById(id); return x ? x.value.trim() : ''; };
+      const existing = state.students.find(x=>x.id===(el.dataset.saveStudent||''));
+      let rollNo = valOrEmpty('f-roll');
+      if(isCoaching() && !rollNo && cls && section){
+        const peers = state.students.filter(x=>x.class===cls && x.section===section && (!existing || x.id!==existing.id));
+        const maxR = peers.reduce((m,x)=>Math.max(m, parseInt(x.rollNo,10)||0), 0);
+        rollNo = String(maxR + 1);
+      }
+      const monthlyFeeEl = document.getElementById('f-monthly-fee');
       const data = {
         id: el.dataset.saveStudent || null,
-        name: document.getElementById('f-name').value.trim(),
-        rollNo: document.getElementById('f-roll').value.trim(),
+        name: valOrEmpty('f-name'),
+        rollNo: rollNo,
         class: cls,
-        stream: stream,
+        stream: isCoaching() ? '' : stream,
         section: section,
-        color: document.getElementById('f-color').value,
-        subjects: Array.from(subjectEls).map(x=>x.value),
+        color: valOrEmpty('f-color') || COLOR_PALETTE[0],
+        subjects: isCoaching() ? (existing ? existing.subjects||[] : []) : Array.from(subjectEls).map(x=>x.value),
         fees: feeDraft.slice(),
-        photo: photoDraft,
-        guardianName: document.getElementById('f-guardian').value.trim(),
-        address: document.getElementById('f-address').value.trim(),
-        idCardNo: document.getElementById('f-idcard').value.trim(),
-        contact: document.getElementById('f-contact').value.trim(),
-        dob: document.getElementById('f-dob').value,
-        gender: document.getElementById('f-gender').value,
+        photo: isCoaching() ? (existing ? existing.photo||'' : '') : photoDraft,
+        guardianName: valOrEmpty('f-guardian'),
+        address: document.getElementById('f-address') ? valOrEmpty('f-address') : (existing ? existing.address||'' : ''),
+        idCardNo: document.getElementById('f-idcard') ? valOrEmpty('f-idcard') : (existing ? existing.idCardNo||'' : ''),
+        contact: valOrEmpty('f-contact'),
+        dob: document.getElementById('f-dob') ? document.getElementById('f-dob').value : (existing ? existing.dob||'' : ''),
+        gender: document.getElementById('f-gender') ? document.getElementById('f-gender').value : (existing ? existing.gender||'' : ''),
+        monthlyFee: monthlyFeeEl ? (parseFloat(monthlyFeeEl.value) || '') : (existing ? existing.monthlyFee||'' : ''),
       };
-      if(!data.name || !data.rollNo || !data.class || !data.section){
-        showToast('Name, roll no, class and section are required');
+      if(!data.name || !data.class || !data.section || (!isCoaching() && !data.rollNo)){
+        showToast(isCoaching() ? 'Name, class and batch are required' : 'Name, roll no, class and section are required');
         return;
       }
       saveStudent(data);
@@ -2367,8 +2522,8 @@ button:active{transform:scale(.95)}
 input,select{border-radius:14px;padding:12px;transition:box-shadow .2s}
 input:focus,select:focus{box-shadow:0 0 0 4px rgba(91,79,233,.18)}
 .ins{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
-.types{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
-.types button{padding:12px 4px;border-radius:14px;border:2px solid var(--line);background:#fff;font-weight:700;transition:.2s}
+.types{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px}
+.types button{padding:12px 6px;border-radius:14px;border:2px solid var(--line);background:#fff;font-weight:700;font-size:.86rem;transition:.2s;cursor:pointer}
 .types button.on{border-color:var(--primary);background:#eeecff;transform:translateY(-2px)}
 @keyframes rise{from{opacity:0;transform:translateY(18px)}}
 @keyframes sheet{from{transform:translateY(100%)}}
@@ -2390,18 +2545,27 @@ input:focus,select:focus{box-shadow:0 0 0 4px rgba(91,79,233,.18)}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 <script>
-const TYPES = { school:['🏫 School',12,'Class','Classes'], college:['🎓 College',5,'Year','Years'], institute:['🏛️ Institute',6,'Batch','Batches'] };
+const TYPES = { school:['🏫 School',12,'Class','Classes'], college:['🎓 College',5,'Year','Years'], institute:['🏛️ Institute',6,'Batch','Batches'], coaching:['📖 Tuition / Coaching',12,'Class','Classes'] };
 function applyType(){
   const t = TYPES[state.orgType] ? state.orgType : 'school';
   CLASS_LIST.splice(0, CLASS_LIST.length, ...Array.from({length:TYPES[t][1]}, (_,i)=>String(i+1)));
   STREAM_CLASSES.splice(0, STREAM_CLASSES.length, ...(t==='school' ? ['11','12'] : []));
 }
 const baseApply = applyRemoteState;
-applyRemoteState = d => { baseApply(d); applyType(); };
+applyRemoteState = d => { baseApply(d); state.feeReceipts ||= []; state.waSettings ||= { groupName:'', groupLink:'', autoFeeMsg:true, template:'{student} fees of {amount} for the month of {months} has been received.' }; applyType(); };
 const baseRegister = registerAdmin;
 registerAdmin = async (u,p) => {
   const ok = await baseRegister(u,p);
-  if(ok){ state.orgType = ui.orgType || 'school'; applyType(); await saveState(true); }
+  if(ok){
+    state.orgType = ui.orgType || 'school';
+    if(state.orgType === 'coaching'){
+      state.structure.sections = ['A','B','C'];
+      state.feeReceipts = [];
+      state.waSettings = { groupName:'', groupLink:'', autoFeeMsg:true, template:'{student} fees of {amount} for the month of {months} has been received.' };
+    }
+    applyType();
+    await saveState(true);
+  }
   return ok;
 };
 
@@ -2442,7 +2606,7 @@ function studentStatsHTML(s){
     <div class="bar"><div><span>Paid ${esc(String(money(paid)))}</span><span>Pending ${esc(String(money(due)))}</span></div><div class="track"><i style="width:${share}%;background:var(--green)"></i></div></div></div>`;
 }
 const baseTab = renderTab;
-renderTab = () => ui.tab==='stats' ? renderStats() : baseTab();
+renderTab = () => (ui.tab==='stats' && !isCoaching()) ? renderStats() : baseTab();
 
 async function downloadSheets(){
   try{
@@ -2458,7 +2622,7 @@ async function downloadSheets(){
   }catch(e){ console.error(e); showToast('Could not make the sheet. Check your internet and try again'); }
 }
 
-const viewKey = () => JSON.stringify([ui.currentUser ? ui.tab : ui.authMode, ...[ui.editingStudent, ui.viewingStudentId, ui.editingTeacher, ui.editingFee, ui.showAccountModal].map(x => x && typeof x==='object' ? (x.id || x.studentId || 1) + String(x.month||'') : x || 0)]);
+const viewKey = () => JSON.stringify([ui.currentUser ? ui.tab : ui.authMode, ...[ui.editingStudent, ui.viewingStudentId, ui.editingTeacher, ui.editingFee, ui.showAccountModal, ui.waModal].map(x => x && typeof x==='object' ? (x.id || x.studentId || 1) + String(x.month||'') : x || 0)]);
 let lastKey = '';
 const baseRender = render;
 render = function(){
@@ -2475,9 +2639,14 @@ render = function(){
 
   const name = document.getElementById('register-admin-username');
   if(name){
-    name.closest('.field').insertAdjacentHTML('beforebegin', '<label>Register as</label><div class="types">' + Object.entries(TYPES).map(([k,t])=>`<button type="button" data-type="${k}" class="${(ui.orgType||'school')===k?'on':''}">${t[0]}</button>`).join('') + '</div>');
+    const curType = ui.orgType || 'school';
+    name.closest('.field').insertAdjacentHTML('beforebegin', '<label>Register as</label><div class="types">' + Object.entries(TYPES).map(([k,t])=>`<button type="button" data-type="${k}" class="${curType===k?'on':''}">${t[0]}</button>`).join('') + '</div>');
     app.querySelectorAll('[data-type]').forEach(b=>b.onclick = ()=>{ ui.orgType = b.dataset.type; render(); });
     document.getElementById('register-admin-password').placeholder = 'At least 6 characters';
+    if(curType==='coaching'){
+      const subEl = app.querySelector('.auth-card .sub');
+      if(subEl) subEl.textContent = 'Tuition / Coaching mode: Attendance, Fees (by Class & Batch A/B/C), PDF record downloads & WhatsApp group fee messages only.';
+    }
   }
   if(!ui.currentUser) return;
   const sheet = document.getElementById('sheet-btn'); if(sheet) sheet.onclick = downloadSheets;
@@ -2488,7 +2657,15 @@ render = function(){
   const t = TYPES[state.orgType];
   if(t && state.orgType!=='school'){
     const walk = document.createTreeWalker(app, NodeFilter.SHOW_TEXT); let n;
-    while((n = walk.nextNode())) n.nodeValue = n.nodeValue.replace(/\bClasses\b/g, t[3]).replace(/\bClass\b/g, t[2]).replace('(1–12)', '(1–'+t[1]+')');
+    while((n = walk.nextNode())){
+      let v = n.nodeValue;
+      if(state.orgType==='coaching'){
+        v = v.replace(/\bSections\b/g, 'Batches').replace(/\bSection\b/g, 'Batch').replace(/\bsections\b/g, 'batches').replace(/\bsection\b/g, 'batch');
+      } else {
+        v = v.replace(/\bClasses\b/g, t[3]).replace(/\bClass\b/g, t[2]).replace('(1–12)', '(1–'+t[1]+')');
+      }
+      if(v !== n.nodeValue) n.nodeValue = v;
+    }
   }
   const nav = app.querySelector('nav'), on = nav && nav.querySelector('button.active');
   if(on) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - 16;
@@ -2673,6 +2850,7 @@ function decorate(){
     if(st){ const subs = app.querySelectorAll('.auth-card .sub'); subs[1].textContent = 'Log in with your student account.'; subs[subs.length-1].textContent = 'Students: ask your school for a login.'; document.getElementById('login-submit').textContent = 'Log in as Student'; }
   }
   if(!ui.currentUser) return;
+  if(isCoaching()) return;
   const nav = app.querySelector('nav');
   if(nav){
     [['exams','📝 Exam Result'],['notices','📢 Notices'], ...(isAdmin() ? [['logins','🔑 Student Logins']] : [])].forEach(([k,l])=>{ nav.insertAdjacentHTML('beforeend', navBtn(k,l)); nav.lastElementChild.onclick = ()=>{ ui.tab = k; render(); }; });
@@ -2825,7 +3003,7 @@ render = () => {
   idRender();
   shown = key;
   const nav = app.querySelector('nav');
-  if(nav && isStaff() && !ui.preview){
+  if(nav && isStaff() && !ui.preview && !isCoaching()){
     nav.insertAdjacentHTML('beforeend', navBtn('scan','📷 Scan'));
     nav.lastElementChild.onclick = ()=>{ ui.tab = 'scan'; render(); };
     const bio = app.querySelector('.modal .biodata-view'), who = state.students.find(x=>x.id===ui.viewingStudentId);
@@ -2998,9 +3176,15 @@ render = () => {
     if((ui.tab==='home' || ui.tab==='attendance') && days.length) main.insertAdjacentHTML('beforeend', `<div class="card"><h2>📅 Coming holidays</h2>${days.map(d=>`<div class="row"><span>${d}</span><span>${esc(p.holidays[d])}</span></div>`).join('')}</div>`);
   } else {
     const ready = outbox().filter(r=>!r.left).length;
-    tab('homework','📚 Homework'); tab('holidays','📅 Holidays'); tab('msgs','💬 Messages'+(ready ? ' ('+ready+')' : ''));
-    const off = state.holidays[ui.attendanceDate || todayStr()];
-    if(ui.tab==='attendance' && off){ main.classList.add('holiday'); main.insertAdjacentHTML('afterbegin', `<div class="card">🎉 <b>Holiday:</b> ${esc(off)}. No attendance needed.</div>`); }
+    if(isCoaching()){
+      const pendingReceipts = (state.feeReceipts||[]).filter(r=>!r.sent).length;
+      const totalBadge = ready + pendingReceipts;
+      tab('msgs','💬 Auto Msg'+(totalBadge ? ' ('+totalBadge+')' : ''));
+    } else {
+      tab('homework','📚 Homework'); tab('holidays','📅 Holidays'); tab('msgs','💬 Messages'+(ready ? ' ('+ready+')' : ''));
+      const off = state.holidays[ui.attendanceDate || todayStr()];
+      if(ui.tab==='attendance' && off){ main.classList.add('holiday'); main.insertAdjacentHTML('afterbegin', `<div class="card">🎉 <b>Holiday:</b> ${esc(off)}. No attendance needed.</div>`); }
+    }
   }
   const act = nav.querySelector('.active'); if(act) nav.scrollLeft = act.offsetLeft - nav.offsetLeft - 16;
   each('[data-file]', b=>openPdf(b.dataset.file, b.textContent.replace('📎 ','')));
@@ -3116,7 +3300,7 @@ render = () => {
   if(!ui.currentUser || ui.currentUser.role==='student' || ui.preview) return;
   app.querySelectorAll('main > [data-go="scan"]').forEach(e=>e.remove());
   const header = app.querySelector('header'), main = app.querySelector('main');
-  if(header){
+  if(header && !isCoaching()){
     header.insertAdjacentHTML('beforeend', '<div class="gpay"><label class="gscan"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M3 8V3h5M16 3h5v5M21 16v5h-5M8 21H3v-5M7 12h10"/></svg>Scan student QR<input type="file" accept="image/*" capture="environment" class="qr-in" hidden></label><label class="ggal">🖼️<input type="file" accept="image/*" class="qr-in" hidden></label></div>');
     bindScan(openById);
   }
@@ -3137,20 +3321,29 @@ async function studentPdf(s){
   try{
     await loadPdfLib();
     const doc = new jspdf.jsPDF(); let y = 18;
-    const line = (text, size=11, bold=false) => { if(y>280){ doc.addPage(); y = 18; } doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size); doc.text(String(text).replace(/—/g,'-'), 14, y); y += size*0.55+2; };
+    const line = (text, size=11, bold=false) => { if(y>280){ doc.addPage(); y = 18; } doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size); doc.text(String(text).replace(/—/g,'-').replace(/₹/g,'Rs. '), 14, y); y += size*0.55+2; };
     const h = studentAttendanceHistory(s.id), n = k => h.filter(x=>x.status===k).length;
-    line((state.institute||{}).name || 'School', 18, true);
+    const pct = h.length ? Math.round(100*n('present')/h.length)+'%' : 'N/A';
+    line((state.institute||{}).name || (isCoaching() ? 'Coaching Center' : 'School'), 18, true);
     line(`${s.name}, ${groupLabel(s)}, Roll ${s.rollNo||'-'}`, 12);
+    if(s.contact) line(`Phone: ${s.contact}`, 10);
     y += 4; line('Attendance', 14, true);
-    line(`Present ${n('present')}, Absent ${n('absent')}, Leave ${n('leave')}, Days marked ${h.length}`);
-    y += 4; line('Marksheet', 14, true);
-    (state.exams||[]).forEach(e=>{
-      const m = (state.marks[e.id]||{})[s.id]; if(!m) return; const c = score(m, e.max);
-      line(`${e.name}: ${c ? `${c.got}/${c.full} (${c.pc}%)` : 'Absent'}`, 12, true);
-      Object.entries(m).forEach(([k,v])=>line(`    ${k}: ${v==='AB' ? 'Absent' : v+' / '+e.max}`));
-    });
+    line(`Present ${n('present')}, Absent ${n('absent')}, Leave ${n('leave')}, Days marked ${h.length} (${pct})`);
+    if(isCoaching() && h.length){
+      h.slice(0,30).forEach(x=>line(`    ${x.date}: ${x.status.toUpperCase()}`, 10));
+    }
+    if(!isCoaching()){
+      y += 4; line('Marksheet', 14, true);
+      (state.exams||[]).forEach(e=>{
+        const m = (state.marks[e.id]||{})[s.id]; if(!m) return; const c = score(m, e.max);
+        line(`${e.name}: ${c ? `${c.got}/${c.full} (${c.pc}%)` : 'Absent'}`, 12, true);
+        Object.entries(m).forEach(([k,v])=>line(`    ${k}: ${v==='AB' ? 'Absent' : v+' / '+e.max}`));
+      });
+    }
     y += 4; line('Fees', 14, true);
-    (s.fees||[]).forEach(f=>line(`${formatMonth(f.month)}: Rs. ${f.amount}, ${feeStatusLabel(f.status)}${f.status==='partial' ? `, paid Rs. ${f.paidAmount||0}` : ''}`));
+    const fs = feeSummary(s);
+    line(`Total paid: Rs. ${fs.totalPaid} | Total due: Rs. ${fs.totalDue}`, 11, true);
+    (s.fees||[]).slice().sort((a,b)=>a.month.localeCompare(b.month)).forEach(f=>line(`${formatMonth(f.month)}: Rs. ${f.amount}, ${feeStatusLabel(f.status)}${f.status==='partial' ? `, paid Rs. ${f.paidAmount||0}` : ''}`));
     const file = new File([doc.output('blob')], `report-${s.name.replace(/\W+/g,'-')}.pdf`, { type:'application/pdf' });
     if(navigator.canShare && navigator.canShare({ files:[file] })){
       try{ await navigator.share({ files:[file], title:'Student report' }); return; }
@@ -3164,7 +3357,7 @@ render = () => {
   repRender();
   const bio = document.querySelector('#app .modal .biodata-view'), s = state.students.find(x=>x.id===ui.viewingStudentId);
   if(!bio || !s || !ui.currentUser || ui.currentUser.role==='student') return;
-  bio.closest('.modal').querySelector('h3').insertAdjacentHTML('beforebegin', '<button class="btn amber full" id="rep-pdf" style="margin-bottom:12px">📄 Send report PDF to parent</button>');
+  bio.closest('.modal').querySelector('h3').insertAdjacentHTML('beforebegin', `<button class="btn amber full" id="rep-pdf" style="margin-bottom:12px">${isCoaching() ? '📄 Download Attendance & Fees PDF' : '📄 Send report PDF to parent'}</button>`);
   document.getElementById('rep-pdf').onclick = ()=>studentPdf(s);
   loadPdfLib().catch(()=>{});
 };
@@ -3220,5 +3413,994 @@ render = () => {
 setInterval(autoSend, 60000);
 </script>
 <!-- v8 end -->
+<!-- v9 coaching start -->
+<style>
+.chip-bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.chip-btn{padding:6px 12px;border-radius:99px;border:1.5px solid var(--line);background:#fff;color:var(--ink-soft);font-size:.78rem;font-weight:700;cursor:pointer;font-family:inherit;transition:.15s}
+.chip-btn.on{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 10px rgba(91,79,233,.22)}
+.chip-btn.batch.on{background:var(--teal);border-color:var(--teal)}
+.month-chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 10px}
+.month-chip{padding:6px 10px;border-radius:10px;border:1.5px solid var(--line);background:var(--paper);color:var(--ink);font-size:.76rem;font-weight:700;cursor:pointer;font-family:inherit}
+.month-chip.on{background:#DCF7E9;border-color:var(--green);color:#0E6B40}
+.wa-preview{background:#E7F8EE;border:1.5px solid #B6E9CB;border-radius:14px;padding:12px 14px;font-size:.88rem;color:#144D31;white-space:pre-wrap;margin:10px 0;line-height:1.45}
+.wa-btn{background:#25D366!important;color:#fff!important}
+.wa-status{display:inline-flex;align-items:center;gap:4px;font-size:.72rem;font-weight:700;padding:3px 9px;border-radius:99px}
+.wa-status.sent{background:#DCF7E9;color:#0E6B40}
+.wa-status.pending{background:#FFF1D6;color:#9A6200}
+.wa-status.failed{background:#FFE3E7;color:var(--coral)}
+.code-note{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:10px;font-size:.74rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;color:var(--ink-soft);margin-top:8px;white-space:pre}
+</style>
+<script>
+// ---------- Coaching & Fee Receipt WhatsApp Automation ----------
+const WA_HOOK_URL = 'rb-wa-webhook-url';
+const WA_HOOK_KEY = 'rb-wa-webhook-key';
+const DEFAULT_FEE_TPL = '{student} fees of {amount} for the month of {months} has been received.';
+
+function waCfg(){
+  return Object.assign({
+    groupName: '',
+    groupLink: '',
+    autoFeeMsg: true,
+    template: DEFAULT_FEE_TPL
+  }, state.waSettings || {});
+}
+function safeHttpUrl(url){
+  const s = String(url || '').trim();
+  return /^https?:\/\/[^\s]+$/i.test(s) ? s : '';
+}
+function formatMonthsList(months){
+  const list = [...new Set((months||[]).filter(Boolean))].sort();
+  if(!list.length) return '';
+  const parsed = list.map(m => {
+    const [y, mo] = m.split('-');
+    const d = new Date(parseInt(y,10), parseInt(mo,10)-1, 1);
+    return { y, label: d.toLocaleDateString('en-US', { month:'short' }) };
+  });
+  const sameYear = parsed.every(p => p.y === parsed[0].y);
+  if(parsed.length === 1) return parsed[0].label + ' ' + parsed[0].y;
+  if(sameYear) return parsed.map(p => p.label).join(', ') + ' ' + parsed[0].y;
+  return parsed.map(p => p.label + ' ' + p.y).join(', ');
+}
+function formatFeeReceiptMsg(student, amount, months, tplOverride){
+  const cfg = waCfg();
+  const tpl = (tplOverride || cfg.template || DEFAULT_FEE_TPL).trim() || DEFAULT_FEE_TPL;
+  const center = (state.institute && state.institute.name) || (isCoaching() ? 'Tuition / Coaching Center' : 'School');
+  const amtStr = '₹' + (Number(amount)||0).toLocaleString('en-IN');
+  const monthStrList = formatMonthsList(months);
+  const clsStr = student ? groupLabel(student) : '';
+  return tpl
+    .replace(/\{student\}/gi, student ? student.name : 'Student')
+    .replace(/\{amount\}/gi, amtStr)
+    .replace(/\{months?\}/gi, monthStrList)
+    .replace(/\{class\}/gi, clsStr)
+    .replace(/\{batch\}/gi, student ? (student.section || '') : '')
+    .replace(/\{center\}/gi, center)
+    .replace(/\{date\}/gi, todayStr());
+}
+function splitAmountEvenly(total, count){
+  const tot = Math.round((Number(total)||0) * 100);
+  if(count <= 0) return [];
+  const base = Math.floor(tot / count);
+  const rem = tot - base * count;
+  return Array.from({ length:count }, (_, i) => (base + (i === count - 1 ? rem : 0)) / 100);
+}
+function recentMonthOptions(centerMonth, spanBack, spanFwd){
+  const [y, m] = (centerMonth || monthStr()).split('-').map(n=>parseInt(n,10));
+  const out = [];
+  for(let i = -spanBack; i <= spanFwd; i++){
+    const d = new Date(y, m - 1 + i, 1);
+    out.push(d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0'));
+  }
+  return out;
+}
+function shortMonthLabel(ym){
+  const [y, mo] = ym.split('-');
+  const d = new Date(parseInt(y,10), parseInt(mo,10)-1, 1);
+  return d.toLocaleDateString('en-US', { month:'short', year:'2-digit' });
+}
+function copyTextQuiet(text){
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    return navigator.clipboard.writeText(text).then(()=>true).catch(()=>false);
+  }
+  try{
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand('copy'); ta.remove();
+    return Promise.resolve(ok);
+  }catch(e){ return Promise.resolve(false); }
+}
+async function sendFeeWebhook(receipt){
+  const url = safeHttpUrl(stored(WA_HOOK_URL, ''));
+  if(!url) return { ok:false, skipped:true };
+  const token = stored(WA_HOOK_KEY, '');
+  const headers = { 'Content-Type':'application/json' };
+  if(token) headers['Authorization'] = token.startsWith('Bearer ') ? token : 'Bearer ' + token;
+  if(token) headers['x-api-key'] = token;
+  const payload = {
+    event: 'fee_received',
+    receiptId: receipt.id,
+    groupName: waCfg().groupName || '',
+    groupLink: safeHttpUrl(waCfg().groupLink || ''),
+    studentName: receipt.studentName,
+    classBatch: receipt.classBatch,
+    phone: receipt.phone || '',
+    amount: receipt.amount,
+    months: receipt.months,
+    monthsLabel: formatMonthsList(receipt.months),
+    status: receipt.status,
+    message: receipt.text,
+    center: (state.institute && state.institute.name) || '',
+    recordedAt: receipt.at
+  };
+  try{
+    const res = await fetch(url, { method:'POST', headers, body:JSON.stringify(payload) });
+    if(!res.ok) return { ok:false, error:'HTTP ' + res.status };
+    return { ok:true };
+  }catch(e){
+    return { ok:false, error:e.message || 'network' };
+  }
+}
+async function triggerFeeReceipt(student, amount, months, status, forceOpenModal){
+  state.feeReceipts ||= [];
+  const text = formatFeeReceiptMsg(student, amount, months);
+  const receipt = {
+    id: uid(),
+    studentId: student.id,
+    studentName: student.name,
+    classBatch: groupLabel(student),
+    phone: phone(student),
+    amount: Number(amount)||0,
+    months: [...new Set(months)].sort(),
+    status,
+    text,
+    at: nowIso(),
+    sent: false,
+    sentVia: ''
+  };
+  state.feeReceipts.unshift(receipt);
+  if(state.feeReceipts.length > 200) state.feeReceipts = state.feeReceipts.slice(0, 200);
+  await saveState(true);
+
+  const hasHook = !!safeHttpUrl(stored(WA_HOOK_URL, ''));
+  if(hasHook){
+    const r = await sendFeeWebhook(receipt);
+    if(r.ok){
+      receipt.sent = true;
+      receipt.sentVia = 'webhook';
+      receipt.sentAt = nowIso();
+      receipt.lastError = '';
+      await saveState(true);
+      showToast('Fee saved & sent to WhatsApp group webhook ✓');
+      if(forceOpenModal){
+        ui.waModal = { receiptId: receipt.id, text, studentName: student.name, studentPhone: receipt.phone, autoSent: true, copied: false };
+      }
+      render();
+      return receipt;
+    } else {
+      receipt.lastError = r.error || 'failed';
+      await saveState(true);
+      showToast('Webhook failed (' + receipt.lastError + ') — share via WhatsApp');
+    }
+  }
+  const copied = await copyTextQuiet(text);
+  ui.waModal = { receiptId: receipt.id, text, studentName: student.name, studentPhone: receipt.phone, autoSent: false, copied, webhookError: receipt.lastError || '' };
+  render();
+  return receipt;
+}
+function openWaReceiptById(id){
+  const rec = (state.feeReceipts||[]).find(r=>r.id===id);
+  if(!rec) return;
+  copyTextQuiet(rec.text).then(copied=>{
+    ui.waModal = { receiptId: rec.id, text: rec.text, studentName: rec.studentName, studentPhone: rec.phone || '', autoSent: rec.sentVia==='webhook', copied, webhookError: rec.lastError || '' };
+    render();
+  });
+}
+function renderWaModal(){
+  const m = ui.waModal;
+  if(!m) return '';
+  const cfg = waCfg();
+  const groupUrl = safeHttpUrl(cfg.groupLink);
+  const waShareUrl = 'https://wa.me/?text=' + encodeURIComponent(m.text);
+  const waDirectUrl = m.studentPhone ? 'https://wa.me/' + m.studentPhone + '?text=' + encodeURIComponent(m.text) : '';
+  return `
+    <div class="modal-bg" data-close-wa-modal="1">
+      <div class="modal" onclick="event.stopPropagation()">
+        <h2>${m.autoSent ? '✅ WhatsApp group notified' : '💬 WhatsApp fee receipt ready'}</h2>
+        <div class="hint" style="margin-bottom:6px;">
+          ${m.autoSent
+            ? 'Sent automatically through your WhatsApp group webhook.'
+            : (m.webhookError
+              ? 'Webhook error (' + esc(m.webhookError) + '). Send directly to your WhatsApp group below:'
+              : (cfg.groupName ? 'Send to <strong>' + esc(cfg.groupName) + '</strong>:' : 'Message ready to send to your WhatsApp group:') + (m.copied ? ' (Copied to clipboard ✓)' : ''))}
+        </div>
+        <div class="wa-preview">${esc(m.text)}</div>
+        <div style="display:grid;gap:8px;margin-top:12px;">
+          <a class="btn wa-btn full" target="_blank" rel="noopener" href="${waShareUrl}" data-wa-mark-sent="${esc(m.receiptId)}">Send to WhatsApp Group</a>
+          <button type="button" class="btn teal full" id="wa-copy-btn">Copy message</button>
+          ${groupUrl ? `<a class="btn secondary full" target="_blank" rel="noopener" href="${esc(groupUrl)}">Open saved group link${cfg.groupName ? ' ('+esc(cfg.groupName)+')' : ''}</a>` : ''}
+          ${waDirectUrl ? `<a class="btn secondary full" target="_blank" rel="noopener" href="${waDirectUrl}" data-wa-mark-sent="${esc(m.receiptId)}">Send directly to student / parent</a>` : ''}
+          ${navigator.share ? `<button type="button" class="btn secondary full" id="wa-native-share">Share via apps…</button>` : ''}
+        </div>
+        ${!safeHttpUrl(stored(WA_HOOK_URL,'')) ? `<div class="hint" style="margin-top:12px;">Tip: For 100% silent background posting to a WhatsApp group, connect a webhook API in the <strong>Auto Msg</strong> tab.</div>` : ''}
+        <div class="modal-actions">
+          <div></div>
+          <div class="right-group">
+            <button type="button" class="btn secondary" data-close-wa-modal="1">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ---------- Multi-month Fee Modal (Coaching Mode) ----------
+const baseRenderFeeQuickModal = renderFeeQuickModal;
+renderFeeQuickModal = function(){
+  if(!isCoaching()) return baseRenderFeeQuickModal();
+  const ef = ui.editingFee;
+  const s = state.students.find(x=>x.id===ef.studentId);
+  if(!s) return '';
+  if(!Array.isArray(ef.months) || !ef.months.length) ef.months = [ef.month || monthStr()];
+  if(ef.amtMode !== 'per') ef.amtMode = 'total';
+  if(ef.sendWa === undefined) ef.sendWa = waCfg().autoFeeMsg !== false;
+  const isNew = ef.isNew;
+  const monthOpts = [...new Set([...recentMonthOptions(ef.month || monthStr(), 3, 2), ...ef.months])].sort();
+  const rawAmt = Number(ef.amount) || 0;
+  const effectiveTotal = ef.amtMode === 'per' ? rawAmt * ef.months.length : rawAmt;
+  const paidAmt = ef.status === 'paid' ? effectiveTotal : (ef.status === 'partial' ? (Number(ef.paidAmount)||0) : 0);
+  const previewText = formatFeeReceiptMsg(s, paidAmt || effectiveTotal, ef.months);
+  return `
+    <div class="modal-bg" data-close-fee-modal="1">
+      <div class="modal" onclick="event.stopPropagation()">
+        <h2>${esc(s.name)} — Record Fees</h2>
+        <div class="hint" style="margin-bottom:10px;">${esc(groupLabel(s))}${s.rollNo ? ' · Roll ' + esc(s.rollNo) : ''}</div>
+
+        <label>Select month(s) <span class="hint">(tap multiple e.g. Nov &amp; Dec)</span></label>
+        <div class="month-chips">
+          ${monthOpts.map(m=>`<button type="button" class="month-chip ${ef.months.includes(m)?'on':''}" data-toggle-fee-month="${m}">${esc(shortMonthLabel(m))}</button>`).join('')}
+        </div>
+        <div style="display:flex;gap:8px;margin-bottom:12px;">
+          <input type="month" id="qf-add-month" value="${esc(ef.month || monthStr())}">
+          <button type="button" class="btn secondary small" id="qf-add-month-btn" style="white-space:nowrap;">+ Add month</button>
+        </div>
+
+        <div class="grid cols-2">
+          <div class="field"><label>${ef.months.length>1 ? (ef.amtMode==='per'?'Amount per month (₹)':'Total amount (₹)') : 'Amount (₹)'}</label><input type="number" id="qf-amount" value="${ef.amount!=='' && ef.amount!==undefined ? esc(ef.amount) : esc(s.monthlyFee||'')}" min="0" placeholder="e.g. 1500"></div>
+          <div class="field"><label>Status</label>
+            <select id="qf-status">
+              <option value="paid" ${ef.status==='paid'?'selected':''}>Paid</option>
+              <option value="partial" ${ef.status==='partial'?'selected':''}>Partially paid</option>
+              <option value="unpaid" ${ef.status==='unpaid'?'selected':''}>Not paid</option>
+            </select>
+          </div>
+        </div>
+
+        ${ef.months.length > 1 ? `
+        <div class="chip-bar" style="margin-top:-4px;">
+          <button type="button" class="chip-btn ${ef.amtMode==='total'?'on':''}" data-qf-amtmode="total">Total for all ${ef.months.length} months</button>
+          <button type="button" class="chip-btn ${ef.amtMode==='per'?'on':''}" data-qf-amtmode="per">Per month (×${ef.months.length})</button>
+        </div>` : ''}
+
+        <div class="field" id="qf-paid-field" style="${ef.status==='partial'?'':'display:none;'}"><label>Amount paid (₹)</label><input type="number" id="qf-paidamount" value="${ef.paidAmount||''}" min="0" placeholder="e.g. 750"></div>
+
+        <div id="qf-wa-wrap" style="${ef.status==='unpaid'?'display:none;':''}">
+          <label class="checkbox-row" style="margin:8px 0 4px;">
+            <input type="checkbox" id="qf-send-wa" ${ef.sendWa?'checked':''}> Send WhatsApp group receipt message on save
+          </label>
+          <div class="wa-preview" id="qf-wa-preview" style="font-size:.82rem;">${esc(previewText)}</div>
+        </div>
+
+        <div class="modal-actions">
+          <div>${!isNew ? `<button class="btn danger" data-remove-fee-record="1">Delete</button>` : ''}</div>
+          <div class="right-group">
+            <button class="btn secondary" data-close-fee-modal="1">Cancel</button>
+            <button class="btn amber" id="qf-save-multi">Save${ef.status!=='unpaid' && ef.sendWa ? ' &amp; Message' : ''}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+};
+
+// Detect newly-paid fees added via the Student Edit modal in coaching mode
+const baseSaveStudentCoaching = saveStudent;
+saveStudent = function(d){
+  if(!isCoaching()) return baseSaveStudentCoaching(d);
+  const prev = state.students.find(x=>x.id===d.id);
+  const prevPaidMap = new Map();
+  if(prev) (prev.fees||[]).forEach(f=>{
+    const p = f.status==='paid' ? (Number(f.amount)||0) : (f.status==='partial' ? (Number(f.paidAmount)||0) : 0);
+    prevPaidMap.set(f.month, p);
+  });
+  baseSaveStudentCoaching(d);
+  const saved = state.students.find(x => (d.id && x.id===d.id) || (x.name===d.name && x.class===d.class && x.section===d.section && x.rollNo===d.rollNo));
+  if(saved && waCfg().autoFeeMsg !== false){
+    const newlyPaid = (saved.fees||[]).filter(f=>{
+      const curP = f.status==='paid' ? (Number(f.amount)||0) : (f.status==='partial' ? (Number(f.paidAmount)||0) : 0);
+      return curP > 0 && curP > (prevPaidMap.get(f.month)||0);
+    });
+    if(newlyPaid.length){
+      const total = newlyPaid.reduce((t,f)=>t + (f.status==='paid' ? Number(f.amount)||0 : Number(f.paidAmount)||0), 0);
+      const months = newlyPaid.map(f=>f.month);
+      const status = newlyPaid.every(f=>f.status==='paid') ? 'paid' : 'partial';
+      triggerFeeReceipt(saved, total, months, status, false);
+    }
+  }
+};
+
+// ---------- Coaching Quick Filter Chips ----------
+function coachingChipBar(target){
+  const activeCls = target === 'students' ? ui.studentFilter.class : (target === 'attendance' ? ui.attendanceFilter.class : ui.feesFilter.class);
+  const activeBatch = target === 'students' ? ui.studentFilter.section : (target === 'attendance' ? ui.attendanceFilter.section : ui.feesFilter.section);
+  const classes = [...new Set(['11','12', ...state.students.map(s=>s.class).filter(Boolean)])].sort((a,b)=>(+a||99)-(+b||99));
+  const batches = [...new Set(['A','B','C', ...(state.structure.sections||[])])];
+  return `
+    <div style="margin-bottom:8px;">
+      <div class="hint" style="margin-bottom:4px;">Quick filter — Class</div>
+      <div class="chip-bar">
+        <button type="button" class="chip-btn ${!activeCls?'on':''}" data-qc="${target}::class::">All Classes</button>
+        ${classes.map(c=>`<button type="button" class="chip-btn ${activeCls===c?'on':''}" data-qc="${target}::class::${esc(c)}">Class ${esc(c)}</button>`).join('')}
+      </div>
+      <div class="hint" style="margin-bottom:4px;">Quick filter — Batch</div>
+      <div class="chip-bar" style="margin-bottom:4px;">
+        <button type="button" class="chip-btn batch ${!activeBatch?'on':''}" data-qc="${target}::section::">All Batches</button>
+        ${batches.map(b=>`<button type="button" class="chip-btn batch ${activeBatch===b?'on':''}" data-qc="${target}::section::${esc(b)}">${/^batch\b/i.test(b)?esc(b):'Batch '+esc(b)}</button>`).join('')}
+      </div>
+    </div>
+  `;
+}
+
+// ---------- Coaching Auto Msg Tab ----------
+function renderCoachingAutoMsg(){
+  const cfg = waCfg();
+  const hookUrl = stored(WA_HOOK_URL, '');
+  const hookKey = stored(WA_HOOK_KEY, '');
+  const receipts = state.feeReceipts || [];
+  const sampleStudent = state.students[0] || { name:'Rahul', class:'12', section:'A' };
+  const sampleMsg = formatFeeReceiptMsg(sampleStudent, 1500, ['2026-11','2026-12'], ui.draft.waTemplate ?? cfg.template);
+  const inst = state.institute || {};
+  const a = autoCfg();
+  const attOutbox = outbox().filter(r=>!r.left);
+  return `
+    <div class="card">
+      <h2>💬 Coaching &amp; WhatsApp Group Settings</h2>
+      <p class="hint" style="margin-bottom:10px;">When you save a student's fee as Paid or Partial, this message is automatically triggered for your WhatsApp group.</p>
+      <div class="sw" style="background:linear-gradient(135deg,#25D366,#0EAE9E);margin-top:0;margin-bottom:12px;">
+        <span class="swi">🧾</span>
+        <span><b>Auto Fee Receipt Message</b><small>Triggers whenever fees are recorded</small></span>
+        <button type="button" class="tog ${cfg.autoFeeMsg!==false?'on':''}" id="wa-auto-toggle" aria-label="Auto fee message"></button>
+      </div>
+      <div class="grid cols-2">
+        <div class="field"><label>Coaching center name</label><input data-d="cName" value="${val('cName', inst.name||'')}" placeholder="e.g. Sharma Maths Coaching"></div>
+        <div class="field"><label>WhatsApp group name</label><input data-d="waGroupName" value="${val('waGroupName', cfg.groupName||'')}" placeholder="e.g. Class 11 &amp; 12 Fees Group"></div>
+      </div>
+      <div class="field"><label>WhatsApp group invite link (optional)</label><input data-d="waGroupLink" value="${val('waGroupLink', cfg.groupLink||'')}" placeholder="https://chat.whatsapp.com/..."></div>
+      <div class="field">
+        <label>Fee message template</label>
+        <textarea data-d="waTemplate" id="wa-tpl-input" rows="2">${val('waTemplate', cfg.template || DEFAULT_FEE_TPL)}</textarea>
+        <div class="hint">Placeholders: <code>{student}</code> <code>{amount}</code> <code>{months}</code> <code>{class}</code> <code>{batch}</code> <code>{center}</code> <code>{date}</code></div>
+      </div>
+      <div class="wa-preview" id="wa-tpl-preview">${esc(sampleMsg)}</div>
+      <button type="button" class="btn amber full" id="wa-settings-save">Save WhatsApp settings</button>
+    </div>
+
+    <div class="card">
+      <h2>⚡ Automatic Background Sending (Webhook API)</h2>
+      <p class="hint" style="margin-bottom:10px;">For <strong>100% silent posting</strong> into your WhatsApp group without tapping Send, connect any WhatsApp gateway/bot webhook (e.g. Green-API, UltraMsg, Evolution API, Make/Zapier, or a Node relay). Leave empty to use <strong>one-tap WhatsApp Group Share</strong> (works right away).</p>
+      <div class="field"><label>Webhook POST URL</label><input type="url" data-d="waHookUrl" value="${val('waHookUrl', hookUrl)}" placeholder="https://your-bot.example.com/webhook/fees" autocomplete="off"></div>
+      <div class="field"><label>Bearer Token / API Key (optional)</label><input type="password" data-d="waHookKey" value="${val('waHookKey', hookKey)}" placeholder="Stored only on this device" autocomplete="off"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn teal" style="flex:1" id="wa-hook-save">Save webhook</button>
+        <button type="button" class="btn secondary" id="wa-hook-test">Send test</button>
+        ${hookUrl ? `<button type="button" class="btn danger" id="wa-hook-clear">Disconnect</button>` : ''}
+      </div>
+      <div class="hint" style="margin-top:8px;">Webhook URL &amp; token stay only in this browser (never uploaded to the database).</div>
+      <div class="code-note">{
+  "event": "fee_received",
+  "groupName": "Class 11 &amp; 12 Fees Group",
+  "studentName": "Rahul",
+  "classBatch": "Class 12 — Batch A",
+  "amount": 1500,
+  "months": ["2026-11", "2026-12"],
+  "message": "Rahul fees of ₹1,500 for the month of Nov, Dec 2026 has been received."
+}</div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <h2 style="margin-bottom:0;">🧾 Fee Receipt Messages (${receipts.length})</h2>
+        ${receipts.some(r=>r.sent) ? `<button type="button" class="btn secondary small" id="wa-clear-sent">Clear sent</button>` : ''}
+      </div>
+      ${receipts.length===0 ? `<div class="hint">No fee receipts yet. Save a Paid or Partial fee in the Fees tab to generate one automatically.</div>` : receipts.slice(0,30).map(r=>`
+        <div style="border-bottom:1px solid var(--line);padding:10px 0;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <b>${esc(r.studentName)} · ${money(r.amount)}</b>
+            <span class="wa-status ${r.sent?'sent':(r.lastError?'failed':'pending')}">${r.sent ? (r.sentVia==='webhook'?'✓ Sent (webhook)':'✓ Sent') : (r.lastError ? '⚠ Failed' : 'Pending')}</span>
+          </div>
+          <div class="hint" style="margin:3px 0;">${esc(r.classBatch)} · ${esc(formatMonthsList(r.months))} · ${esc(formatTs(r.at))}</div>
+          <div style="font-size:.82rem;color:var(--ink);margin:4px 0 8px;">${esc(r.text)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn wa-btn small" data-open-wa-rec="${esc(r.id)}">WhatsApp</button>
+            <button type="button" class="btn secondary small" data-copy-wa-rec="${esc(r.id)}">Copy</button>
+            ${hookUrl && !r.sent ? `<button type="button" class="btn teal small" data-retry-wa-rec="${esc(r.id)}">Retry webhook</button>` : ''}
+            ${!r.sent ? `<button type="button" class="btn secondary small" data-mark-wa-sent="${esc(r.id)}">Mark sent</button>` : ''}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+
+    <div class="card">
+      <h2>🔔 Parent Reminders (Optional)</h2>
+      <div class="sw" style="background:linear-gradient(135deg,#5B4FE9,#8b5cf6)"><span class="swi">✅</span><span><b>Daily attendance</b><small>30 minutes after marking</small></span><button type="button" class="tog ${a.daily?'on':''}" data-auto="daily"></button></div>
+      <div class="sw" style="background:linear-gradient(135deg,#FF5D73,#FF9A6B)"><span class="swi">🚨</span><span><b>Long absence</b><small>Absent more than ${a.absentDays} days in a row</small></span><button type="button" class="tog ${a.absent?'on':''}" data-auto="absent"></button></div>
+      <div class="sw" style="background:linear-gradient(135deg,#0EAE9E,#1FBF75)"><span class="swi">💰</span><span><b>Fees overdue</b><small>After day ${a.dueDay} of the month</small></span><button type="button" class="tog ${a.fees?'on':''}" data-auto="fees"></button></div>
+      <label style="margin-top:10px;">Fee due date (day of each month)</label><input type="number" min="1" max="28" id="due-day" value="${a.dueDay}">
+      ${attOutbox.length ? `<button type="button" class="btn secondary full" id="by-hand" style="margin-top:10px;">${ui.byHand ? 'Hide' : 'Show ready parent messages'} (${attOutbox.length})</button>${ui.byHand ? attOutbox.map(r=>{ const num = phone(r.s), t = encodeURIComponent(r.text); return `<div style="border-top:1px solid var(--line);padding:10px 0;"><b>${esc(r.s.name)}</b><p class="hint" style="margin:4px 0 8px;">${esc(r.text)}</p>${num ? `<a class="btn teal small" target="_blank" rel="noopener" href="https://wa.me/${num}?text=${t}" data-sent="${esc(r.key)}">WhatsApp</a> <a class="btn secondary small" href="sms:+${num}?body=${t}" data-sent="${esc(r.key)}">SMS</a>` : '<span class="hint">No phone number</span>'}</div>`; }).join('') : ''}` : ''}
+    </div>
+
+    <div class="card">
+      <h2>📄 Download PDF Records</h2>
+      <div class="grid cols-2">
+        <button type="button" class="btn teal" data-dl-att-pdf="1">Attendance PDF</button>
+        <button type="button" class="btn amber" data-dl-fee-pdf="month">Month Fees PDF</button>
+        <button type="button" class="btn secondary" style="grid-column:1/-1;" data-dl-fee-pdf="all">Complete Fees History PDF</button>
+      </div>
+    </div>
+  `;
+}
+
+// ---------- Attendance & Fees PDF Exports ----------
+function pdfClean(s){
+  return String(s === undefined || s === null ? '' : s).replace(/—/g,'-').replace(/₹/g,'Rs. ').replace(/[^\x20-\x7E]/g,'');
+}
+function drawPdfHeader(doc, title, subtitle){
+  const inst = state.institute || {};
+  doc.setFillColor(91, 79, 233);
+  doc.rect(0, 0, doc.internal.pageSize.getWidth(), 28, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.text(pdfClean(inst.name || (isCoaching() ? 'Tuition / Coaching Center' : 'Roll Book')), 14, 12);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.text(pdfClean(title), 14, 19);
+  doc.setFontSize(8.5);
+  const meta = [subtitle, 'Generated: ' + todayStr(), inst.phone ? 'Ph: ' + inst.phone : ''].filter(Boolean).join('  |  ');
+  doc.text(pdfClean(meta), 14, 24.5);
+  doc.setTextColor(34, 37, 74);
+  return 36;
+}
+function drawPdfTable(doc, startY, columns, rows){
+  const pageH = doc.internal.pageSize.getHeight();
+  const pageW = doc.internal.pageSize.getWidth();
+  const marginX = 14;
+  let y = startY;
+  const drawHead = () => {
+    doc.setFillColor(232, 230, 250);
+    doc.rect(marginX, y - 5, pageW - marginX * 2, 8, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.2);
+    doc.setTextColor(66, 56, 196);
+    let x = marginX + 2;
+    columns.forEach(c => { doc.text(pdfClean(c.label), x, y, { maxWidth: c.w - 3 }); x += c.w; });
+    doc.setTextColor(34, 37, 74);
+    y += 7;
+  };
+  drawHead();
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  rows.forEach((r, idx) => {
+    if(y > pageH - 18){
+      doc.addPage();
+      y = 18;
+      drawHead();
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.2);
+    }
+    if(idx % 2 === 1){
+      doc.setFillColor(246, 246, 252);
+      doc.rect(marginX, y - 4.4, pageW - marginX * 2, 6.8, 'F');
+    }
+    let x = marginX + 2;
+    columns.forEach((c, ci) => {
+      const val = pdfClean(r[ci]);
+      doc.text(val.length > Math.floor(c.w / 1.65) ? val.slice(0, Math.floor(c.w / 1.65) - 1) + '.' : val, x, y);
+      x += c.w;
+    });
+    y += 6.8;
+  });
+  return y;
+}
+function addPdfFooters(doc){
+  const count = doc.internal.getNumberOfPages();
+  for(let i = 1; i <= count; i++){
+    doc.setPage(i);
+    doc.setFontSize(7.5);
+    doc.setTextColor(120, 120, 140);
+    doc.text(`Page ${i} of ${count}  -  Roll Book`, 14, doc.internal.pageSize.getHeight() - 8);
+  }
+}
+async function downloadAttendancePdf(){
+  try{
+    await loadPdfLib();
+    const assignments = currentAssignments();
+    const filter = ui.attendanceFilter || { class:'', section:'' };
+    const list = assignments ? sortStudents(scopedPool()) : filteredStudents(filter);
+    const date = ui.attendanceDate || todayStr();
+    const monthPrefix = date.slice(0, 7);
+    const filterDesc = [
+      filter.class ? 'Class ' + filter.class : 'All Classes',
+      filter.section ? (isCoaching() ? 'Batch ' + filter.section : 'Section ' + filter.section) : (isCoaching() ? 'All Batches' : 'All Sections'),
+      'Date: ' + date
+    ].join('  |  ');
+    const doc = new jspdf.jsPDF('p', 'mm', 'a4');
+    let y = drawPdfHeader(doc, 'Attendance Record', filterDesc);
+    const stats = attendanceStatsForDate(date, list);
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5);
+    doc.text(pdfClean(`Day Summary (${date}):  Total ${list.length}  |  Present ${stats.present}  |  Absent ${stats.absent}  |  Leave ${stats.leave}  |  Unmarked ${Math.max(0, list.length - stats.marked)}`), 14, y);
+    y += 9;
+    const rec = state.attendance[date] || {};
+    const dayRows = list.map(s => {
+      const st = markStatus(rec[s.id]) || 'unmarked';
+      const mh = studentAttendanceHistory(s.id).filter(h=>h.date.startsWith(monthPrefix));
+      const mp = mh.filter(h=>h.status==='present').length;
+      const ma = mh.filter(h=>h.status==='absent').length;
+      const ml = mh.filter(h=>h.status==='leave').length;
+      const pct = mh.length ? Math.round(100 * mp / mh.length) + '%' : '-';
+      return [s.rollNo || '-', s.name, groupLabel(s), st.toUpperCase(), `${mp}P / ${ma}A / ${ml}L`, pct];
+    });
+    if(!dayRows.length){
+      doc.setFont('helvetica', 'normal'); doc.text('No students in this filter.', 14, y);
+    } else {
+      y = drawPdfTable(doc, y, [
+        { label:'Roll', w:15 },
+        { label:'Student Name', w:52 },
+        { label: isCoaching() ? 'Class / Batch' : 'Class / Sec', w:40 },
+        { label:'Today', w:24 },
+        { label: formatMonth(monthPrefix), w:31 },
+        { label:'Month %', w:20 }
+      ], dayRows);
+    }
+
+    const monthDates = Object.keys(state.attendance).filter(d=>d.startsWith(monthPrefix) && !(state.holidays||{})[d]).sort();
+    if(monthDates.length && list.length){
+      doc.addPage('a4', 'l');
+      let ly = drawPdfHeader(doc, 'Monthly Attendance Register - ' + formatMonth(monthPrefix), [filter.class ? 'Class ' + filter.class : 'All Classes', filter.section ? (isCoaching() ? 'Batch ' + filter.section : 'Section ' + filter.section) : 'All'].join(' | '));
+      const shownDates = monthDates.slice(-20);
+      const nameW = 48, sumW = 22;
+      const dayW = Math.min(12, Math.floor((269 - nameW - sumW) / shownDates.length));
+      const cols = [{ label:'Name (Class/Batch)', w:nameW }, ...shownDates.map(d=>({ label:d.slice(8), w:dayW })), { label:'P/Tot', w:sumW }];
+      const regRows = list.map(s => {
+        let p = 0, t = 0;
+        const marks = shownDates.map(d => {
+          const st = markStatus((state.attendance[d]||{})[s.id]);
+          if(!st) return '-';
+          t++; if(st==='present') p++;
+          return st==='present' ? 'P' : st==='absent' ? 'A' : 'L';
+        });
+        return [`${s.name} (${s.class}-${s.section})`, ...marks, `${p}/${t}`];
+      });
+      drawPdfTable(doc, ly, cols, regRows);
+    }
+    addPdfFooters(doc);
+    const fname = `attendance-${filter.class||'all'}-${filter.section||'all'}-${date}.pdf`;
+    const file = new File([doc.output('blob')], fname, { type:'application/pdf' });
+    if(navigator.canShare && navigator.canShare({ files:[file] })){
+      try{ await navigator.share({ files:[file], title:'Attendance PDF' }); return; }
+      catch(e){ if(e.name==='AbortError') return; }
+    }
+    doc.save(fname);
+    showToast('Attendance PDF downloaded');
+  }catch(e){ console.error(e); showToast('Could not make Attendance PDF. Check your internet.'); }
+}
+async function downloadFeesPdf(mode){
+  try{
+    await loadPdfLib();
+    const assignments = currentAssignments();
+    const filter = ui.feesFilter || { class:'', section:'' };
+    const basePool = assignments ? scopedPool() : state.students;
+    const list = assignments ? sortStudents(basePool) : sortStudents(filterPool(basePool, filter));
+    const month = ui.feesMonth || monthStr();
+    const isAll = mode === 'all';
+    const filterDesc = [
+      filter.class ? 'Class ' + filter.class : 'All Classes',
+      filter.section ? (isCoaching() ? 'Batch ' + filter.section : 'Section ' + filter.section) : (isCoaching() ? 'All Batches' : 'All Sections'),
+      isAll ? 'All Months' : 'Month: ' + formatMonth(month)
+    ].join('  |  ');
+    const doc = new jspdf.jsPDF('p', 'mm', 'a4');
+    let y = drawPdfHeader(doc, isAll ? 'Complete Fees Record' : 'Fees Record - ' + formatMonth(month), filterDesc);
+
+    let totalPaid = 0, totalDue = 0;
+    let rows = [];
+    if(isAll){
+      list.forEach(s => {
+        const fs = feeSummary(s);
+        totalPaid += fs.totalPaid;
+        totalDue += fs.totalDue;
+        const paidMonths = (s.fees||[]).filter(f=>f.status==='paid').map(f=>f.month).sort();
+        const dueMonths = (s.fees||[]).filter(f=>f.status!=='paid').map(f=>f.month).sort();
+        rows.push([
+          s.rollNo || '-',
+          s.name,
+          groupLabel(s),
+          paidMonths.length ? paidMonths.map(shortMonthLabel).join(', ') : '-',
+          dueMonths.length ? dueMonths.map(shortMonthLabel).join(', ') : '-',
+          'Rs. ' + fs.totalPaid,
+          'Rs. ' + fs.totalDue
+        ]);
+      });
+    } else {
+      rows = list.map(s => {
+        const f = (s.fees||[]).find(x=>x.month===month);
+        if(!f) return [s.rollNo || '-', s.name, groupLabel(s), '-', 'NO RECORD', 'Rs. 0', '-'];
+        const amt = Number(f.amount)||0;
+        const paid = f.status==='paid' ? amt : (f.status==='partial' ? (Number(f.paidAmount)||0) : 0);
+        const due = Math.max(0, amt - paid);
+        totalPaid += paid;
+        totalDue += due;
+        return [s.rollNo || '-', s.name, groupLabel(s), 'Rs. ' + amt, feeStatusLabel(f.status).toUpperCase(), 'Rs. ' + paid, 'Rs. ' + due];
+      });
+    }
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5);
+    doc.text(pdfClean(`Summary:  Students ${list.length}  |  Total Collected: Rs. ${totalPaid.toLocaleString('en-IN')}  |  Total Pending: Rs. ${totalDue.toLocaleString('en-IN')}`), 14, y);
+    y += 9;
+    if(!rows.length){
+      doc.setFont('helvetica', 'normal'); doc.text('No students in this filter.', 14, y);
+    } else if(isAll){
+      y = drawPdfTable(doc, y, [
+        { label:'Roll', w:12 },
+        { label:'Student Name', w:38 },
+        { label: isCoaching() ? 'Class / Batch' : 'Class / Sec', w:30 },
+        { label:'Paid Months', w:35 },
+        { label:'Pending Months', w:31 },
+        { label:'Paid', w:18 },
+        { label:'Due', w:18 }
+      ], rows);
+    } else {
+      y = drawPdfTable(doc, y, [
+        { label:'Roll', w:14 },
+        { label:'Student Name', w:44 },
+        { label: isCoaching() ? 'Class / Batch' : 'Class / Sec', w:36 },
+        { label:'Amount', w:22 },
+        { label:'Status', w:24 },
+        { label:'Paid', w:21 },
+        { label:'Due', w:21 }
+      ], rows);
+    }
+
+    const recs = (state.feeReceipts || []).filter(r => isAll || (r.months||[]).includes(month));
+    if(isCoaching() && recs.length){
+      if(y > 230){ doc.addPage(); y = 18; } else { y += 10; }
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+      doc.text('Fee Payment Receipts Log', 14, y); y += 7;
+      drawPdfTable(doc, y, [
+        { label:'Date', w:22 },
+        { label:'Student', w:38 },
+        { label:'Class / Batch', w:30 },
+        { label:'Months', w:40 },
+        { label:'Amount', w:22 },
+        { label:'Status', w:30 }
+      ], recs.slice(0,50).map(r=>[
+        (r.at||'').slice(0,10),
+        r.studentName,
+        r.classBatch,
+        formatMonthsList(r.months),
+        'Rs. ' + (Number(r.amount)||0),
+        r.sent ? (r.sentVia==='webhook'?'SENT (AUTO)':'SENT (WA)') : 'PENDING'
+      ]));
+    }
+
+    addPdfFooters(doc);
+    const fname = `fees-${isAll ? 'all' : month}-${filter.class||'all'}-${filter.section||'all'}.pdf`;
+    const file = new File([doc.output('blob')], fname, { type:'application/pdf' });
+    if(navigator.canShare && navigator.canShare({ files:[file] })){
+      try{ await navigator.share({ files:[file], title:'Fees PDF' }); return; }
+      catch(e){ if(e.name==='AbortError') return; }
+    }
+    doc.save(fname);
+    showToast('Fees PDF downloaded');
+  }catch(e){ console.error(e); showToast('Could not make Fees PDF. Check your internet.'); }
+}
+
+// ---------- Guard renderTab & renderMsgs cleanly ----------
+const v9PrevTab = renderTab;
+renderTab = () => {
+  if(isCoaching() && !['dashboard','students','attendance','fees','msgs'].includes(ui.tab)) ui.tab = 'dashboard';
+  if(isCoaching() && ui.tab === 'msgs') return renderCoachingAutoMsg();
+  return v9PrevTab();
+};
+
+const v9PrevRender = render;
+render = () => {
+  v9PrevRender();
+  const app = document.getElementById('app');
+  if(!app) return;
+
+  // Bind WhatsApp Receipt Modal (works whenever ui.waModal is active)
+  if(ui.waModal){
+    app.insertAdjacentHTML('beforeend', renderWaModal());
+    app.querySelectorAll('[data-close-wa-modal]').forEach(el=>el.onclick = ()=>{ ui.waModal = null; render(); });
+    const copyBtn = document.getElementById('wa-copy-btn');
+    if(copyBtn) copyBtn.onclick = async ()=>{
+      const ok = await copyTextQuiet(ui.waModal.text);
+      showToast(ok ? 'Copied message ✓' : 'Select and copy the message above');
+    };
+    const shareBtn = document.getElementById('wa-native-share');
+    if(shareBtn) shareBtn.onclick = async ()=>{
+      try{
+        await navigator.share({ title:'Fee Receipt', text: ui.waModal.text });
+        const rec = (state.feeReceipts||[]).find(r=>r.id===ui.waModal.receiptId);
+        if(rec){ rec.sent = true; rec.sentVia = 'share'; rec.sentAt = nowIso(); await saveState(true); }
+      }catch(e){}
+    };
+    app.querySelectorAll('[data-wa-mark-sent]').forEach(el=>el.onclick = ()=>setTimeout(async ()=>{
+      const rec = (state.feeReceipts||[]).find(r=>r.id===el.dataset.waMarkSent);
+      if(rec){ rec.sent = true; rec.sentVia = 'whatsapp'; rec.sentAt = nowIso(); await saveState(true); }
+    }, 600));
+  }
+
+  if(!ui.currentUser || ui.currentUser.role==='student' || ui.preview) return;
+
+  // PDF Download buttons (available across tabs & modes)
+  app.querySelectorAll('[data-dl-att-pdf]').forEach(el=>el.onclick = downloadAttendancePdf);
+  app.querySelectorAll('[data-dl-fee-pdf]').forEach(el=>el.onclick = ()=>downloadFeesPdf(el.dataset.dlFeePdf));
+
+  // Direct WA receipt button on Fees tab rows
+  app.querySelectorAll('[data-wa-fee]').forEach(el=>el.onclick = ()=>{
+    const [sid, month] = el.dataset.waFee.split('::');
+    const s = state.students.find(x=>x.id===sid);
+    if(!s) return;
+    const f = (s.fees||[]).find(x=>x.month===month);
+    if(!f) return;
+    const amt = f.status==='paid' ? (Number(f.amount)||0) : (Number(f.paidAmount)||0);
+    const existing = (state.feeReceipts||[]).find(r=>r.studentId===sid && (r.months||[]).includes(month) && Number(r.amount)===amt);
+    if(existing) return openWaReceiptById(existing.id);
+    triggerFeeReceipt(s, amt, [month], f.status, true);
+  });
+
+  // Profile modal quick fee button
+  app.querySelectorAll('[data-quick-fee-from-profile]').forEach(el=>el.onclick = ()=>{
+    const studentId = el.dataset.quickFeeFromProfile;
+    const s = state.students.find(x=>x.id===studentId);
+    if(!s) return;
+    const month = ui.feesMonth || monthStr();
+    const existing = (s.fees||[]).find(f=>f.month===month);
+    ui.viewingStudentId = null;
+    ui.editingFee = existing
+      ? { studentId, month, months:[month], amount:existing.amount, amtMode:'total', status:existing.status, paidAmount:existing.paidAmount, sendWa:waCfg().autoFeeMsg!==false, isNew:false }
+      : { studentId, month, months:[month], amount:s.monthlyFee||'', amtMode:'total', status:'paid', paidAmount:s.monthlyFee||0, sendWa:waCfg().autoFeeMsg!==false, isNew:true };
+    render();
+  });
+
+  if(!isCoaching()) return;
+
+  // Bind [data-d] inputs since decorate() returns early in coaching mode
+  app.querySelectorAll('[data-d]').forEach(i=>i.oninput = ()=>{ ui.draft[i.dataset.d] = i.value; });
+
+  // Replace "Today by class" heading on Dashboard for coaching mode
+  if(ui.tab === 'dashboard'){
+    app.querySelectorAll('main .card h2').forEach(h=>{
+      if(/Today by class/i.test(h.textContent)) h.textContent = '📍 Today by class & batch';
+    });
+  }
+
+  // Inject quick Class 11/12 & Batch A/B/C filter chips on Students, Attendance, Fees
+  if(['students','attendance','fees'].includes(ui.tab)){
+    const filtersEl = app.querySelector('main .filters');
+    if(filtersEl && !app.querySelector('main .chip-bar')){
+      filtersEl.insertAdjacentHTML('beforebegin', coachingChipBar(ui.tab));
+      app.querySelectorAll('[data-qc]').forEach(b=>b.onclick = ()=>{
+        const [target, field, val] = b.dataset.qc.split('::');
+        if(target==='students'){ ui.studentFilter[field] = val; if(field==='class') ui.studentFilter.stream=''; }
+        if(target==='attendance'){ ui.attendanceFilter[field] = val; if(field==='class') ui.attendanceFilter.stream=''; }
+        if(target==='fees'){ ui.feesFilter[field] = val; if(field==='class') ui.feesFilter.stream=''; }
+        render();
+      });
+    }
+  }
+
+  // Add "Mark All Present" button on Attendance tab in coaching mode
+  if(ui.tab === 'attendance'){
+    const attFilters = app.querySelector('main .filters');
+    if(attFilters && !document.getElementById('mark-all-present')){
+      const list = filteredStudents(ui.attendanceFilter);
+      if(list.length){
+        attFilters.insertAdjacentHTML('afterend', `<div style="margin-bottom:10px;"><button type="button" class="btn secondary small" id="mark-all-present">✅ Mark all ${list.length} shown present</button></div>`);
+        document.getElementById('mark-all-present').onclick = ()=>{
+          const date = ui.attendanceDate || todayStr();
+          if(!state.attendance[date]) state.attendance[date] = {};
+          const now = nowIso(), by = ui.currentUser ? ui.currentUser.username : '';
+          list.forEach(s=>{ state.attendance[date][s.id] = { status:'present', at:now, by }; });
+          saveState(true); render(); showToast(`Marked ${list.length} students present`);
+        };
+      }
+    }
+  }
+
+  // Ensure clicking + Add / Edit on Fees tab initializes multi-month coaching modal properly
+  app.querySelectorAll('[data-quick-fee]').forEach(el=>{
+    el.onclick = ()=>{
+      const studentId = el.dataset.quickFee;
+      const s = state.students.find(x=>x.id===studentId);
+      const month = ui.feesMonth || monthStr();
+      const existing = s ? (s.fees||[]).find(f=>f.month===month) : null;
+      ui.editingFee = existing
+        ? { studentId, month, months:[month], amount:existing.amount, amtMode:'total', status:existing.status, paidAmount:existing.paidAmount, sendWa:waCfg().autoFeeMsg!==false, isNew:false }
+        : { studentId, month, months:[month], amount:(s && s.monthlyFee) ? s.monthlyFee : '', amtMode:'total', status:'paid', paidAmount:(s && s.monthlyFee) ? s.monthlyFee : 0, sendWa:waCfg().autoFeeMsg!==false, isNew:true };
+      render();
+    };
+  });
+
+  // Bind Multi-month Fee Modal controls
+  if(ui.editingFee){
+    const ef = ui.editingFee;
+    const s = state.students.find(x=>x.id===ef.studentId);
+    const refreshPreview = () => {
+      const amtInput = document.getElementById('qf-amount');
+      const statusSel = document.getElementById('qf-status');
+      const paidInput = document.getElementById('qf-paidamount');
+      const sendBox = document.getElementById('qf-send-wa');
+      if(amtInput) ef.amount = amtInput.value;
+      if(statusSel) ef.status = statusSel.value;
+      if(paidInput) ef.paidAmount = paidInput.value;
+      if(sendBox) ef.sendWa = sendBox.checked;
+      const paidField = document.getElementById('qf-paid-field');
+      if(paidField) paidField.style.display = ef.status === 'partial' ? '' : 'none';
+      const waWrap = document.getElementById('qf-wa-wrap');
+      if(waWrap) waWrap.style.display = ef.status === 'unpaid' ? 'none' : '';
+      const prevEl = document.getElementById('qf-wa-preview');
+      if(prevEl && s){
+        const raw = Number(ef.amount)||0;
+        const tot = ef.amtMode==='per' ? raw * ef.months.length : raw;
+        const msgAmt = ef.status==='partial' ? (Number(ef.paidAmount)||0) : tot;
+        prevEl.textContent = formatFeeReceiptMsg(s, msgAmt || tot, ef.months);
+      }
+      const saveBtn = document.getElementById('qf-save-multi');
+      if(saveBtn) saveBtn.textContent = (ef.status!=='unpaid' && ef.sendWa) ? 'Save & Message' : 'Save';
+    };
+    app.querySelectorAll('[data-toggle-fee-month]').forEach(btn=>btn.onclick = ()=>{
+      const m = btn.dataset.toggleFeeMonth;
+      const amtInput = document.getElementById('qf-amount'); if(amtInput) ef.amount = amtInput.value;
+      const statusSel = document.getElementById('qf-status'); if(statusSel) ef.status = statusSel.value;
+      if(ef.months.includes(m)){
+        if(ef.months.length === 1) return showToast('Keep at least one month selected');
+        ef.months = ef.months.filter(x=>x!==m);
+      } else {
+        ef.months = [...ef.months, m].sort();
+      }
+      render();
+    });
+    const addMBtn = document.getElementById('qf-add-month-btn');
+    if(addMBtn) addMBtn.onclick = ()=>{
+      const m = document.getElementById('qf-add-month').value;
+      if(!m) return;
+      const amtInput = document.getElementById('qf-amount'); if(amtInput) ef.amount = amtInput.value;
+      if(!ef.months.includes(m)) ef.months = [...ef.months, m].sort();
+      render();
+    };
+    app.querySelectorAll('[data-qf-amtmode]').forEach(btn=>btn.onclick = ()=>{
+      const amtInput = document.getElementById('qf-amount'); if(amtInput) ef.amount = amtInput.value;
+      ef.amtMode = btn.dataset.qfAmtmode;
+      render();
+    });
+    ['qf-amount','qf-paidamount'].forEach(id=>{ const el = document.getElementById(id); if(el) el.oninput = refreshPreview; });
+    const qfs = document.getElementById('qf-status'); if(qfs) qfs.onchange = refreshPreview;
+    const qfw = document.getElementById('qf-send-wa'); if(qfw) qfw.onchange = refreshPreview;
+
+    const saveMultiBtn = document.getElementById('qf-save-multi');
+    if(saveMultiBtn) saveMultiBtn.onclick = async ()=>{
+      refreshPreview();
+      const raw = parseFloat(ef.amount);
+      if(!ef.months.length) return showToast('Select at least one month');
+      if(isNaN(raw) || raw <= 0) return showToast('Enter a valid amount');
+      const months = [...new Set(ef.months)].sort();
+      const amounts = ef.amtMode === 'per' ? months.map(()=>raw) : splitAmountEvenly(raw, months.length);
+      const totalAmount = amounts.reduce((a,b)=>a+b, 0);
+      const totalPaid = ef.status==='paid' ? totalAmount : (ef.status==='partial' ? (parseFloat(ef.paidAmount)||0) : 0);
+      const paids = ef.status==='paid' ? amounts : (ef.status==='partial' ? splitAmountEvenly(totalPaid, months.length) : months.map(()=>0));
+
+      if(!s.fees) s.fees = [];
+      months.forEach((m, i)=>{
+        const rec = { month:m, amount:amounts[i], status:ef.status, paidAmount:paids[i] };
+        const idx = s.fees.findIndex(f=>f.month===m);
+        if(idx > -1) s.fees[idx] = rec; else s.fees.push(rec);
+      });
+      const shouldSend = ef.status !== 'unpaid' && ef.sendWa && totalPaid > 0;
+      const sendStatus = ef.status;
+      ui.editingFee = null;
+      await saveState(true);
+      if(shouldSend){
+        await triggerFeeReceipt(s, totalPaid, months, sendStatus, false);
+      } else {
+        render();
+        showToast('Fee record saved');
+      }
+    };
+  }
+
+  // Bind Coaching Auto Msg Tab controls
+  if(ui.tab === 'msgs'){
+    const tplIn = document.getElementById('wa-tpl-input');
+    const tplPrev = document.getElementById('wa-tpl-preview');
+    if(tplIn && tplPrev){
+      tplIn.oninput = ()=>{
+        ui.draft.waTemplate = tplIn.value;
+        const sample = state.students[0] || { name:'Rahul', class:'12', section:'A' };
+        tplPrev.textContent = formatFeeReceiptMsg(sample, 1500, ['2026-11','2026-12'], tplIn.value);
+      };
+    }
+    const autoTog = document.getElementById('wa-auto-toggle');
+    if(autoTog) autoTog.onclick = async ()=>{
+      const c = waCfg(); c.autoFeeMsg = c.autoFeeMsg === false;
+      state.waSettings = c; await saveState(true); render();
+    };
+    const saveWaBtn = document.getElementById('wa-settings-save');
+    if(saveWaBtn) saveWaBtn.onclick = async ()=>{
+      const cName = (ui.draft.cName ?? (state.institute||{}).name ?? '').trim();
+      state.institute = Object.assign({ name:'', address:'', phone:'', principal:'', logo:'' }, state.institute, { name:cName });
+      state.waSettings = Object.assign(waCfg(), {
+        groupName: (ui.draft.waGroupName ?? waCfg().groupName ?? '').trim(),
+        groupLink: (ui.draft.waGroupLink ?? waCfg().groupLink ?? '').trim(),
+        template: (ui.draft.waTemplate ?? waCfg().template ?? DEFAULT_FEE_TPL).trim() || DEFAULT_FEE_TPL
+      });
+      delete ui.draft.cName; delete ui.draft.waGroupName; delete ui.draft.waGroupLink; delete ui.draft.waTemplate;
+      await saveState(false); render();
+    };
+    const hookSave = document.getElementById('wa-hook-save');
+    if(hookSave) hookSave.onclick = ()=>{
+      const u = (ui.draft.waHookUrl ?? stored(WA_HOOK_URL,'')).trim();
+      if(u && !safeHttpUrl(u)) return showToast('Enter a valid https:// webhook URL');
+      store(WA_HOOK_URL, u);
+      const k = ui.draft.waHookKey !== undefined ? ui.draft.waHookKey.trim() : stored(WA_HOOK_KEY,'');
+      store(WA_HOOK_KEY, k);
+      delete ui.draft.waHookUrl; delete ui.draft.waHookKey;
+      showToast(u ? 'Webhook saved on this device ✓' : 'Webhook cleared');
+      render();
+    };
+    const hookTest = document.getElementById('wa-hook-test');
+    if(hookTest) hookTest.onclick = async ()=>{
+      const u = safeHttpUrl(ui.draft.waHookUrl ?? stored(WA_HOOK_URL,''));
+      if(!u) return showToast('Save a webhook URL first');
+      if(ui.draft.waHookUrl !== undefined) store(WA_HOOK_URL, u);
+      if(ui.draft.waHookKey !== undefined) store(WA_HOOK_KEY, ui.draft.waHookKey.trim());
+      hookTest.disabled = true; hookTest.textContent = 'Sending…';
+      const sample = state.students[0] || { name:'Test Student', class:'12', section:'A' };
+      const testRec = { id:'test-'+uid(), studentName:sample.name, classBatch:groupLabel(sample), phone:'', amount:1500, months:['2026-11','2026-12'], status:'paid', text:formatFeeReceiptMsg(sample, 1500, ['2026-11','2026-12']), at:nowIso() };
+      const res = await sendFeeWebhook(testRec);
+      hookTest.disabled = false; hookTest.textContent = 'Send test';
+      showToast(res.ok ? 'Test webhook sent ✓' : 'Webhook failed: ' + (res.error||'error'));
+    };
+    const hookClear = document.getElementById('wa-hook-clear');
+    if(hookClear) hookClear.onclick = ()=>{ store(WA_HOOK_URL,''); store(WA_HOOK_KEY,''); delete ui.draft.waHookUrl; delete ui.draft.waHookKey; showToast('Webhook disconnected'); render(); };
+
+    const clearSent = document.getElementById('wa-clear-sent');
+    if(clearSent) clearSent.onclick = async ()=>{
+      if(!confirm('Clear sent fee receipt logs?')) return;
+      state.feeReceipts = (state.feeReceipts||[]).filter(r=>!r.sent);
+      await saveState(true); render();
+    };
+    app.querySelectorAll('[data-open-wa-rec]').forEach(el=>el.onclick = ()=>openWaReceiptById(el.dataset.openWaRec));
+    app.querySelectorAll('[data-copy-wa-rec]').forEach(el=>el.onclick = async ()=>{
+      const rec = (state.feeReceipts||[]).find(r=>r.id===el.dataset.copyWaRec);
+      if(rec) showToast((await copyTextQuiet(rec.text)) ? 'Copied ✓' : 'Could not copy');
+    });
+    app.querySelectorAll('[data-retry-wa-rec]').forEach(el=>el.onclick = async ()=>{
+      const rec = (state.feeReceipts||[]).find(r=>r.id===el.dataset.retryWaRec);
+      if(!rec) return;
+      el.disabled = true; el.textContent = 'Sending…';
+      const r = await sendFeeWebhook(rec);
+      if(r.ok){ rec.sent = true; rec.sentVia = 'webhook'; rec.sentAt = nowIso(); rec.lastError = ''; showToast('Sent via webhook ✓'); }
+      else { rec.lastError = r.error || 'failed'; showToast('Failed: ' + rec.lastError); }
+      await saveState(true); render();
+    });
+    app.querySelectorAll('[data-mark-wa-sent]').forEach(el=>el.onclick = async ()=>{
+      const rec = (state.feeReceipts||[]).find(r=>r.id===el.dataset.markWaSent);
+      if(rec){ rec.sent = true; rec.sentVia = 'manual'; rec.sentAt = nowIso(); await saveState(true); render(); }
+    });
+  }
+};
+</script>
+<!-- v9 coaching end -->
 </body>
 </html>
