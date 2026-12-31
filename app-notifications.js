@@ -736,12 +736,12 @@
     var scopeHtml = scopeOptions.map(function (opt) {
       var active = scope === opt.key;
       return '<label class="notif-scope-pill' + (active ? ' on' : '') + '" '
-        + 'style="display:inline-flex;align-items:center;gap:6px;padding:7px 11px;border-radius:999px;cursor:pointer;'
+        + 'style="display:inline-flex;align-items:center;gap:6px;padding:7px 11px;border-radius:999px;cursor:pointer;white-space:nowrap;'
         + 'border:1px solid ' + (active ? 'var(--primary,#5B4FE9)' : 'var(--line,#DAD6F5)') + ';'
         + 'background:' + (active ? '#EEECFF' : 'var(--white,#FFFFFF)') + ';'
         + 'color:' + (active ? 'var(--primary-dark,#4238C4)' : 'var(--ink,#22254A)') + ';font-size:0.8rem;font-weight:700">'
         + '<input type="radio" name="n-scope" data-n-scope="' + escFn(opt.key) + '" value="' + escFn(opt.key) + '"'
-        + (active ? ' checked' : '') + ' style="accent-color:var(--primary,#5B4FE9)">'
+        + (active ? ' checked' : '') + ' style="width:auto;margin:0;accent-color:var(--primary,#5B4FE9)">'
         + escFn(opt.label) + '</label>';
     }).join('');
 
@@ -754,10 +754,10 @@
     var checksHtml = classes.length > 0
       ? classes.map(function (c) {
         var checked = selectedSet.has(c);
-        return '<label style="display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:10px;cursor:pointer;'
-          + 'border:1px solid var(--line,#DAD6F5);background:' + (checked ? '#EEECFF' : 'var(--white,#FFFFFF)') + ';font-size:0.8rem;font-weight:600">'
+        return '<label style="display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:10px;cursor:pointer;white-space:nowrap;'
+          + 'border:1px solid ' + (checked ? 'var(--primary,#5B4FE9)' : 'var(--line,#DAD6F5)') + ';background:' + (checked ? '#EEECFF' : 'var(--white,#FFFFFF)') + ';font-size:0.8rem;font-weight:600">'
           + '<input type="checkbox" data-n-cls="' + escFn(c) + '" value="' + escFn(c) + '"'
-          + (checked ? ' checked' : '') + ' style="accent-color:var(--primary,#5B4FE9)">'
+          + (checked ? ' checked' : '') + ' style="width:auto;margin:0;accent-color:var(--primary,#5B4FE9)">'
           + 'Class ' + escFn(c) + '</label>';
       }).join('')
       : '<span class="hint" style="font-size:0.8rem;color:var(--ink-soft,#5B5E85)">No classes added yet.</span>';
@@ -772,15 +772,15 @@
       + '<div style="font-size:0.78rem;font-weight:700;color:var(--ink,#22254A);margin-bottom:6px">Audience</div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap">' + scopeHtml + '</div>'
       + '</div>'
-      + '<div class="n-single-wrap" style="margin-bottom:10px;' + (scope === 'single' ? '' : 'display:none;') + '">'
+      + '<div id="n-single-wrap" class="n-single-wrap" style="margin-bottom:10px;' + (scope === 'single' ? '' : 'display:none;') + '">'
       + '<label for="n-single-class" style="display:block;font-size:0.76rem;font-weight:700;color:var(--ink-soft,#5B5E85);margin-bottom:4px">Select class</label>'
       + '<select id="n-single-class" style="width:100%">' + singleOptsHtml + '</select>'
       + '</div>'
-      + '<div class="n-classes-wrap" style="margin-bottom:10px;' + (scope === 'classes' ? '' : 'display:none;') + '">'
+      + '<div id="n-multi-wrap" class="n-classes-wrap" style="margin-bottom:10px;' + (scope === 'classes' ? '' : 'display:none;') + '">'
       + '<div style="font-size:0.76rem;font-weight:700;color:var(--ink-soft,#5B5E85);margin-bottom:6px">Select classes</div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap">' + checksHtml + '</div>'
       + '</div>'
-      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+      + '<div style="display:grid;grid-template-columns:minmax(0,1fr);gap:8px">'
       + '<div>'
       + '<label for="n-expiry-preset" style="display:block;font-size:0.76rem;font-weight:700;color:var(--ink-soft,#5B5E85);margin-bottom:4px">Auto-delete after</label>'
       + '<select id="n-expiry-preset" style="width:100%">' + presetOptsHtml + '</select>'

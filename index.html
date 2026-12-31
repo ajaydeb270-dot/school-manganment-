@@ -3508,24 +3508,41 @@ function decorate(){
   const syncNoticeExtrasUi = ()=>{
     const scopeEl = app.querySelector('[data-n-scope]:checked');
     const scope = scopeEl ? scopeEl.value : 'all';
-    const singleWrap = document.getElementById('n-single-wrap');
-    const multiWrap = document.getElementById('n-multi-wrap');
+    const singleWrap = document.getElementById('n-single-wrap') || app.querySelector('.n-single-wrap');
+    const multiWrap = document.getElementById('n-multi-wrap') || app.querySelector('.n-classes-wrap');
     if(singleWrap) singleWrap.style.display = scope==='single' ? '' : 'none';
     if(multiWrap) multiWrap.style.display = scope==='classes' ? '' : 'none';
+    app.querySelectorAll('.notif-scope-pill').forEach(lbl=>{
+      const r = lbl.querySelector('[data-n-scope]');
+      const on = !!(r && r.checked);
+      lbl.classList.toggle('on', on);
+      lbl.style.borderColor = on ? 'var(--primary,#5B4FE9)' : 'var(--line,#DAD6F5)';
+      lbl.style.background = on ? '#EEECFF' : 'var(--white,#FFFFFF)';
+      lbl.style.color = on ? 'var(--primary-dark,#4238C4)' : 'var(--ink,#22254A)';
+    });
   };
-  app.querySelectorAll('[data-n-scope]').forEach(el=>el.onchange = ()=>{ ui.draft.nScope = el.value; syncNoticeExtrasUi(); });
+  app.querySelectorAll('[data-n-scope]').forEach(el=>el.onchange = ()=>{ ui.draft.scope = el.value; syncNoticeExtrasUi(); });
+  on('n-single-class','onchange', e=>{ ui.draft.targetClasses = e.target.value ? [e.target.value] : []; });
+  app.querySelectorAll('[data-n-cls]').forEach(chk=>chk.onchange = ()=>{
+    const lbl = chk.closest('label');
+    if(lbl){
+      lbl.style.borderColor = chk.checked ? 'var(--primary,#5B4FE9)' : 'var(--line,#DAD6F5)';
+      lbl.style.background = chk.checked ? '#EEECFF' : 'var(--white,#FFFFFF)';
+    }
+    ui.draft.targetClasses = [...app.querySelectorAll('[data-n-cls]:checked')].map(x=>x.value);
+  });
   on('n-expiry-preset','onchange', e=>{
     const dIn = document.getElementById('n-expiry-date');
     if(dIn && window.RBNotif){
       dIn.value = RBNotif.clampNoticeExpiry(todayStr(), '', Number(e.target.value)||90);
-      ui.draft.nExpiryDays = e.target.value;
-      ui.draft.nExpiryDate = dIn.value;
+      ui.draft.expiryDays = e.target.value;
+      ui.draft.expiresAt = dIn.value;
     }
   });
   on('n-expiry-date','change', e=>{
     if(window.RBNotif && e.target.value){
       e.target.value = RBNotif.clampNoticeExpiry(todayStr(), e.target.value, 90);
-      ui.draft.nExpiryDate = e.target.value;
+      ui.draft.expiresAt = e.target.value;
     }
   });
   syncNoticeExtrasUi();
@@ -5219,7 +5236,7 @@ render = () => {
     const syncFpdfPeriodUi = () => {
       const p = fpdfPeriodEl.value || 'month';
       ui.fpdfPeriod = p;
-      app.querySelectorAll('[data-fpdf-wrap]').forEach(w=>{ w.style.display = w.dataset.fpdfWrap===p ? '' : 'none'; });
+      app.querySelectorAll('[data-fpdf-group]').forEach(w=>{ w.style.display = w.dataset.fpdfGroup===p ? '' : 'none'; });
     };
     fpdfPeriodEl.onchange = syncFpdfPeriodUi;
     syncFpdfPeriodUi();
