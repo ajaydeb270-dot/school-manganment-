@@ -304,6 +304,8 @@
 <script src="./app-sync.js"></script>
 <script src="./app-notifications.js"></script>
 <script src="./app-pdfs.js"></script>
+<script src="./app-fingerprint.js"></script>
+<script src="./app-qr-attendance.js"></script>
 
 <script>
 window.addEventListener('error', function(e){
@@ -602,6 +604,9 @@ function applyRemoteState(data){
   if(window.RBNotif){
     state.notifications = RBNotif.pruneNotifications(state.notifications);
   }
+  if(window.RBFingerprint){
+    RBFingerprint.ensureFpState(state);
+  }
   if(ui.currentUser){
     const fresh = state.users.find(u=>u.id===ui.currentUser.id);
     if(fresh) ui.currentUser = fresh;
@@ -706,6 +711,10 @@ async function registerAdmin(username, password){
 }
 
 async function logout(){
+  if(typeof _fpMgr !== 'undefined' && _fpMgr){ try{ _fpMgr.closeSession('manual'); }catch(e){} }
+  if(typeof _qrMgr !== 'undefined' && _qrMgr){ try{ _qrMgr.closeSession('manual'); }catch(e){} }
+  if(typeof _qrCam !== 'undefined' && _qrCam){ try{ _qrCam.stop(); }catch(e){} }
+  if(typeof _fpCryptoKey !== 'undefined') _fpCryptoKey = null;
   if(syncCtrl) await syncCtrl.flushSave(true).catch(()=>{});
   try{
     Object.keys(localStorage).forEach(k=>{ if(k.startsWith('rb-cache-')) localStorage.removeItem(k); });
@@ -1772,6 +1781,45 @@ function renderStudents(){
 
 function renderAttendance(){
   const assignments = currentAssignments();
+  const hasQr = !!window.RBQrAtt;
+  const hasFp = !!window.RBFingerprint;
+  const modeBar = (hasQr || hasFp) ? `<div class="types" style="grid-template-columns:repeat(${1+(hasQr?1:0)+(hasFp?1:0)},1fr);margin-bottom:12px;">
+    <button type="button" data-att-view="manual" class="${(ui.attView||'manual')==='manual'?'on':''}">✅ Manual</button>
+    ${hasQr ? `<button type="button" data-att-view="qr" class="${ui.attView==='qr'?'on':''}">📷 Scan QR</button>` : ''}
+    ${hasFp ? `<button type="button" data-att-view="fp" class="${ui.attView==='fp'?'on':''}">🖐 Fingerprint</button>` : ''}
+  </div>` : '';
+  if(ui.attView === 'qr' && window.RBQrAtt){
+    const allowedClasses = assignments ? [...new Set(assignments.map(a=>String(a.class)))].sort((a,b)=>+a-+b) : CLASS_LIST;
+    const selCls = ui.qrClass !== undefined && allowedClasses.includes(String(ui.qrClass)) ? String(ui.qrClass) : (allowedClasses[0] || '');
+    const allowedSecs = assignments ? [...new Set(assignments.filter(a=>String(a.class)===selCls).map(a=>String(a.section)))] : state.structure.sections;
+    const selSec = ui.qrSection !== undefined && allowedSecs.includes(String(ui.qrSection)) ? String(ui.qrSection) : (allowedSecs[0] || '');
+    const selStream = (!isCoaching() && ui.qrStream) ? String(ui.qrStream) : '';
+    const studentsInGroup = scopedPool().filter(s => String(s.class)===selCls && String(s.section)===selSec && (!selStream || String(s.stream||'')===selStream));
+    const snap = (typeof _qrMgr !== 'undefined' && _qrMgr) ? _qrMgr.getSnapshot() : null;
+    ui.qrClass = selCls;
+    ui.qrSection = selSec;
+    return modeBar + RBQrAtt.renderQrAttendanceHtml({
+      state, ui, classList: allowedClasses, sections: allowedSecs, isCoaching: isCoaching(),
+      activeSnapshot: snap, studentsInGroup, esc
+    });
+  }
+  if(ui.attView === 'fp' && window.RBFingerprint){
+    const allowedClasses = assignments ? [...new Set(assignments.map(a=>String(a.class)))].sort((a,b)=>+a-+b) : CLASS_LIST;
+    const selCls = ui.fpClass !== undefined && allowedClasses.includes(String(ui.fpClass)) ? String(ui.fpClass) : (allowedClasses[0] || '');
+    const allowedSecs = assignments ? [...new Set(assignments.filter(a=>String(a.class)===selCls).map(a=>String(a.section)))] : state.structure.sections;
+    const selSec = ui.fpSection !== undefined && allowedSecs.includes(String(ui.fpSection)) ? String(ui.fpSection) : (allowedSecs[0] || '');
+    const selStream = (!isCoaching() && ui.fpStream) ? String(ui.fpStream) : '';
+    const studentsInGroup = scopedPool().filter(s => String(s.class)===selCls && String(s.section)===selSec && (!selStream || String(s.stream||'')===selStream));
+    const snap = (typeof _fpMgr !== 'undefined' && _fpMgr) ? _fpMgr.getSnapshot() : null;
+    ui.fpClass = selCls;
+    ui.fpSection = selSec;
+    return modeBar + RBFingerprint.renderFingerprintHubHtml({
+      state, ui, caps: (typeof _fpCaps !== 'undefined' ? _fpCaps : null),
+      classList: allowedClasses, sections: allowedSecs, isCoaching: isCoaching(),
+      activeSnapshot: snap, unlocked: !!(typeof _fpCryptoKey !== 'undefined' && _fpCryptoKey),
+      studentsInGroup, esc
+    });
+  }
   const list = assignments ? sortStudents(scopedPool()) : filteredStudents(ui.attendanceFilter);
   const date = ui.attendanceDate;
   const rec = state.attendance[date] || {};
@@ -1779,6 +1827,7 @@ function renderAttendance(){
   const showStreamFilter = !assignments && !isCoaching() && ui.attendanceFilter.class && needsStream(ui.attendanceFilter.class);
 
   return `
+    ${modeBar}
     ${assignments ? `<div class="scope-banner">You manage: ${assignments.map(assignmentLabel).join(', ')}</div>` : ''}
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
@@ -1795,7 +1844,7 @@ function renderAttendance(){
         ` : ''}
       </div>
       <div style="font-size:0.8rem; color:var(--ink-soft); margin-bottom:12px;">
-        ${stats.marked} of ${list.length} marked · <span style="color:var(--green); font-weight:700;">${stats.present} present</span> · <span style="color:var(--coral); font-weight:700;">${stats.absent} absent</span> · <span style="color:#C9820C; font-weight:700;">${stats.leave} leave</span>
+        ${stats.marked} of ${list.length} marked · <span style="color:var(--green); font-weight:700;">${stats.present} present</span> · <span class="stat-abs" style="color:var(--coral); font-weight:700;">${stats.absent} absent</span> · <span style="color:#C9820C; font-weight:700;">${stats.leave} leave</span>
       </div>
       ${list.length===0 ? `<div class="empty"><div class="big">🧑‍🎓</div>No students in this view yet.</div>` : `
         <div class="table-wrap">
@@ -2154,6 +2203,23 @@ function renderStudentProfileModal(){
           </table>
           </div>
         `}
+        ${coaching && window.RBQrAtt && isStaff() && s.idNo ? (()=>{
+          let qrSvg = '';
+          if(typeof qrcode !== 'undefined'){
+            const q = qrcode(0, 'M');
+            q.addData(RBQrAtt.attendanceQrText(s));
+            q.make();
+            qrSvg = q.createSvgTag(3, 6);
+          }
+          return `<div class="card idc" style="margin-top:14px;background:var(--bg);box-shadow:none;border:1px solid var(--line);"><h3>Attendance QR ID</h3><b>${esc(s.idNo)}</b>${qrSvg}<div class="hint">Attendance only (no password). Scan from Attendance → Scan QR.</div></div>`;
+        })() : ''}
+        ${window.RBFingerprint && isStaff() ? `<div style="margin-top:14px;">${RBFingerprint.renderStudentFingerprintCardHtml({
+          student: s,
+          templates: RBFingerprint.getStudentTemplates(state, s.id),
+          unlocked: !!(typeof _fpCryptoKey !== 'undefined' && _fpCryptoKey),
+          isCoaching: coaching,
+          esc
+        })}</div>` : ''}
         <div class="modal-actions">
           <div></div>
           <div class="right-group">
@@ -3611,7 +3677,7 @@ render = () => {
 const newId = () => 'RB-' + Array.from({length:6}, ()=>'23456789ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.random()*32|0]).join('');
 function ensureIds(){ let made = false; (state.students||[]).forEach(s=>{ if(!s.idNo){ s.idNo = newId(); made = true; } }); return made; }
 const idSave = saveState;
-saveState = silent => { ensureIds(); return idSave(silent); };
+saveState = (silent, opts) => { ensureIds(); return idSave(silent, opts); };
 const idStudent = saveStudent;
 saveStudent = d => { const o = state.students.find(x=>x.id===d.id); if(o && o.idNo) d.idNo = o.idNo; if(o && o.card) d.card = o.card; idStudent(d); };
 
@@ -5286,6 +5352,20 @@ render = () => {
     };
   }
 
+  // Wire Fingerprint Attendance Hub & Student Profile Enrollment (ALL modes: School, College, Institute & Coaching)
+  if(window.RBFingerprint){
+    if(typeof _fpEnsureCaps === 'function') _fpEnsureCaps();
+    if(typeof bindFingerprintEvents === 'function') bindFingerprintEvents(app);
+  }
+
+  // Wire Continuous QR Code Attendance (ALL modes: School, College, Institute & Coaching)
+  if(typeof _qrCam !== 'undefined' && _qrCam && (!ui.currentUser || !isStaff() || ui.preview || ui.tab !== 'attendance' || ui.attView !== 'qr')){
+    try{ _qrCam.stop(); }catch(e){}
+    _qrCam = null;
+    _qrCamVideo = null;
+  }
+  if(window.RBQrAtt && typeof bindQrAttEvents === 'function') bindQrAttEvents(app);
+
   if(!isCoaching()) return;
 
   // Direct WA receipt button on Fees tab rows (Coaching mode only)
@@ -5643,6 +5723,598 @@ render = () => {
     });
   }
 };
+
+// ---------- Automated Fingerprint Attendance Wiring (All Modes) ----------
+let _fpCryptoKey = null;
+let _fpCaps = null;
+let _fpCapsLoading = false;
+let _fpMgr = null;
+let _fpLastRenderSig = '';
+let _fpScannerAdapter = null;
+
+function _fpEnsureCaps(){
+  if(_fpCaps || _fpCapsLoading || !window.RBFingerprint) return;
+  _fpCapsLoading = true;
+  RBFingerprint.detectCapabilities().then(c=>{
+    _fpCaps = c; _fpCapsLoading = false;
+    if(ui.attView === 'fp') render();
+  }).catch(()=>{ _fpCapsLoading = false; });
+}
+
+function _fpBeep(kind){
+  try{
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    const ctx = new AC();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = kind === 'ok' ? 'sine' : 'triangle';
+    osc.frequency.value = kind === 'ok' ? 880 : 320;
+    gain.gain.value = 0.08;
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start();
+    setTimeout(()=>{ try{ osc.stop(); ctx.close(); }catch(e){} }, kind === 'ok' ? 120 : 210);
+  }catch(e){}
+}
+
+function _fpAdapterConfig(){
+  const meta = (state.fpMeta && typeof state.fpMeta === 'object') ? state.fpMeta : {};
+  const mode = ui.fpScannerMode || meta.scannerMode || 'secugen-webapi';
+  let bridgeUrl = ui.fpBridgeUrl !== undefined ? ui.fpBridgeUrl : (meta.bridgeUrl || '');
+  if(!bridgeUrl && mode === 'secugen-webapi') bridgeUrl = 'https://localhost:8443';
+  if(!bridgeUrl && mode === 'mantra-local') bridgeUrl = 'https://localhost:8003';
+  return { mode, bridgeUrl };
+}
+
+function _fpMakeMgr(){
+  if(_fpMgr) return _fpMgr;
+  _fpMgr = RBFingerprint.createSessionManager({
+    getState: () => state,
+    todayStr: () => todayStr(),
+    nowIso: () => nowIso(),
+    beepFn: _fpBeep,
+    saveAttendanceImmediate: async (date, studentId, status, meta) => {
+      if(!state.attendance[date]) state.attendance[date] = {};
+      const prev = state.attendance[date][studentId];
+      state.attendance[date][studentId] = {
+        status,
+        at: nowIso(),
+        by: (meta && meta.by) || (ui.currentUser ? ui.currentUser.username : ''),
+        via: (meta && meta.via) || 'fingerprint',
+        finger: (meta && meta.finger) || ''
+      };
+      const ok = await saveState(true, { immediate: true });
+      if(!ok){
+        if(prev === undefined) delete state.attendance[date][studentId];
+        else state.attendance[date][studentId] = prev;
+        return false;
+      }
+      const stu = state.students.find(x=>x.id===studentId);
+      if(stu && window.RBNotif){
+        pushNotifSafe([RBNotif.makeNotification({
+          type: 'attendance',
+          audience: 'both',
+          title: `Attendance: ${stu.name} (PRESENT)`,
+          body: `${stu.name} (${groupLabel(stu)}) was marked present via fingerprint for ${date}.`,
+          studentId: stu.id,
+          cls: stu.class,
+          stream: stu.stream || '',
+          section: stu.section,
+          refId: date,
+          by: (meta && meta.by) || '',
+          dedupeKey: `att|${date}|${stu.id}`
+        })]);
+        saveState(true);
+      }
+      return true;
+    },
+    onUpdate: (snap) => {
+      const sig = JSON.stringify([snap && snap.status, snap && snap.present, snap && snap.unmarked, snap && snap.lastBanner && snap.lastBanner.text, snap && snap.recent && snap.recent.length]);
+      const timerEl = document.getElementById('fp-timer');
+      if(sig === _fpLastRenderSig && timerEl && snap){
+        timerEl.textContent = snap.remainingText || '00:00';
+        return;
+      }
+      _fpLastRenderSig = sig;
+      if(ui.attView === 'fp') render();
+    },
+    onComplete: async (summary) => {
+      const lbl = summary && summary.cls ? `Class ${summary.cls} ${isCoaching()?'Batch':'Sec'} ${summary.section}` : 'Class';
+      if(window.RBNotif){
+        pushNotifSafe([RBNotif.makeNotification({
+          type: 'attendance',
+          audience: 'teacher',
+          title: `Fingerprint session complete: ${lbl}`,
+          body: `${summary.present || 0} present, ${summary.unmarked || 0} not yet marked (${summary.reason === 'expired' ? 'timer ended' : 'closed manually'}).`,
+          cls: summary.cls || '',
+          stream: summary.stream || '',
+          section: summary.section || '',
+          by: ui.currentUser ? ui.currentUser.username : '',
+          dedupeKey: `fpsess|${todayStr()}|${summary.groupKey||''}`
+        })]);
+      }
+      await saveState(true, { immediate: true });
+      showToast(summary.reason === 'expired' ? RBFingerprint.MESSAGES.expired : RBFingerprint.MESSAGES.closed);
+      _fpLastRenderSig = '';
+      if(ui.attView === 'fp') render();
+    }
+  });
+  return _fpMgr;
+}
+
+function bindFingerprintEvents(app){
+  const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
+  app.querySelectorAll('[data-att-view]').forEach(b=>b.onclick = ()=>{
+    ui.attView = b.dataset.attView;
+    if(ui.attView === 'fp') _fpEnsureCaps();
+    render();
+  });
+
+  // Vault init / unlock / lock (key stays ONLY in RAM, never saved in Firestore/localStorage)
+  on('fp-vault-init-btn', 'onclick', async ()=>{
+    const p1 = (document.getElementById('fp-vault-pass')||{}).value || '';
+    const p2 = (document.getElementById('fp-vault-pass2')||{}).value || '';
+    if(p1.length < RBFingerprint.MIN_PASSPHRASE_LEN) return showToast('Passphrase must be at least 6 characters');
+    if(p1 !== p2) return showToast('Passphrases do not match');
+    const cfg = _fpAdapterConfig();
+    const res = await RBFingerprint.initVault(state, p1, cfg);
+    if(!res || !res.ok) return showToast((res && res.error) || 'Could not initialize vault');
+    _fpCryptoKey = res.key;
+    await saveState(true, { immediate: true });
+    showToast('Biometric vault created & unlocked ✓');
+    render();
+  });
+  on('fp-vault-unlock-btn', 'onclick', async ()=>{
+    const p = (document.getElementById('fp-vault-pass')||{}).value || '';
+    const res = await RBFingerprint.unlockVault(state, p);
+    if(!res || !res.ok) return showToast((res && res.error) || 'Wrong passphrase');
+    _fpCryptoKey = res.key;
+    showToast('Vault unlocked ✓');
+    render();
+  });
+  on('fp-vault-lock-btn', 'onclick', ()=>{
+    if(_fpMgr) _fpMgr.closeSession('manual');
+    _fpCryptoKey = null;
+    showToast('Vault locked & RAM templates cleared');
+    render();
+  });
+
+  // Scanner configuration
+  on('fp-scanner-mode', 'onchange', e=>{
+    ui.fpScannerMode = e.target.value;
+    if(state.fpMeta){ state.fpMeta.scannerMode = e.target.value; saveState(true); }
+    render();
+  });
+  on('fp-bridge-url', 'onchange', e=>{
+    ui.fpBridgeUrl = e.target.value.trim();
+    if(state.fpMeta){ state.fpMeta.bridgeUrl = ui.fpBridgeUrl; saveState(true); }
+  });
+  on('fp-test-conn-btn', 'onclick', async ()=>{
+    const cfg = _fpAdapterConfig();
+    if(cfg.mode !== 'demo-simulator'){
+      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
+      if(!chk.ok) return showToast(chk.error || 'Invalid Bridge URL');
+    }
+    try{
+      const adapter = RBFingerprint.createScannerAdapter(cfg);
+      const st = await adapter.checkStatus();
+      if(st && st.ok) showToast(adapter.isSimulator ? 'Demo Test Simulator ready (no real hardware)' : 'Scanner connected ✓');
+      else showToast((st && st.error) || RBFingerprint.MESSAGES.disconnected);
+    }catch(e){
+      showToast(RBFingerprint.MESSAGES.disconnected);
+    }
+  });
+
+  // Group & timer selectors
+  on('fp-cls', 'onchange', e=>{ ui.fpClass = e.target.value; ui.fpStream = ''; render(); });
+  on('fp-stream', 'onchange', e=>{ ui.fpStream = e.target.value; render(); });
+  on('fp-section', 'onchange', e=>{ ui.fpSection = e.target.value; render(); });
+  on('fp-duration', 'onchange', e=>{ ui.fpDuration = Number(e.target.value) || 20; });
+
+  // Start continuous 20-minute Fingerprint Attendance Session
+  on('fp-start-btn', 'onclick', async ()=>{
+    if(!_fpCryptoKey) return showToast('Unlock the biometric vault first');
+    const verifyTeacherEl = document.getElementById('fp-verify-teacher');
+    if(verifyTeacherEl && verifyTeacherEl.checked && _fpCaps && _fpCaps.platformAuth && window.PublicKeyCredential){
+      try{
+        const challenge = new Uint8Array(16);
+        crypto.getRandomValues(challenge);
+        await navigator.credentials.get({ publicKey: { challenge, timeout: 30000, userVerification: 'required' } });
+      }catch(e){
+        // Graceful fallback note if browser has no registered passkey for this origin yet
+        showToast('No phone passkey saved on this site yet — continuing with logged-in teacher account');
+      }
+    }
+    const assignments = currentAssignments();
+    const cls = String(ui.fpClass || (assignments && assignments[0] ? assignments[0].class : CLASS_LIST[0] || ''));
+    const stream = isCoaching() ? '' : String(ui.fpStream || '');
+    const section = String(ui.fpSection || (assignments && assignments[0] ? assignments[0].section : state.structure.sections[0] || 'A'));
+    if(assignments && !assignments.some(a=>String(a.class)===cls && String(a.section)===section && (!a.stream || !stream || a.stream===stream))){
+      return showToast(RBFingerprint.MESSAGES.wrongGroup);
+    }
+    const studentsInGroup = scopedPool().filter(s => String(s.class)===cls && String(s.section)===section && (!stream || String(s.stream||'')===stream));
+    if(!studentsInGroup.length) return showToast('No students found in this class and section');
+    const cfg = _fpAdapterConfig();
+    if(cfg.mode !== 'demo-simulator'){
+      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
+      if(!chk.ok) return showToast(chk.error || 'Invalid Bridge URL');
+    }
+    const groupCache = await RBFingerprint.loadGroupSessionCache({ state, cryptoKey: _fpCryptoKey, cls, stream, section });
+    _fpScannerAdapter = RBFingerprint.createScannerAdapter(cfg);
+    const mgr = _fpMakeMgr();
+    const durationMinutes = Number(ui.fpDuration) || RBFingerprint.DEFAULT_SESSION_MINUTES;
+    _fpLastRenderSig = '';
+    mgr.startSession({
+      cls, stream, section, studentsInGroup, groupCache, adapter: _fpScannerAdapter,
+      durationMinutes, teacherName: ui.currentUser ? ui.currentUser.username : '', date: todayStr()
+    });
+    render();
+  });
+
+  on('fp-close-btn', 'onclick', ()=>{ if(_fpMgr) _fpMgr.closeSession('manual'); });
+
+  // Demo Test Simulator buttons (rendered ONLY in demo-simulator mode)
+  app.querySelectorAll('[data-fp-sim]').forEach(b=>b.onclick = async ()=>{
+    if(!_fpMgr) return;
+    const tok = b.dataset.fpSim;
+    if(tok === 'SIM::DISCONNECT'){
+      await _fpMgr.manualScanOnce({ ok:false, error:'disconnected' });
+    } else if(tok === 'SIM::INVALID'){
+      await _fpMgr.manualScanOnce({ ok:false, error:'invalid' });
+    } else {
+      await _fpMgr.manualScanOnce({ ok:true, template: tok, format:'SIM' });
+    }
+  });
+
+  // Manual fallback inside active fingerprint session
+  app.querySelectorAll('[data-fp-manual]').forEach(b=>b.onclick = async ()=>{
+    const sid = b.dataset.fpManual;
+    const stu = state.students.find(x=>x.id===sid);
+    if(!stu) return;
+    const snap = _fpMgr ? _fpMgr.getSnapshot() : null;
+    if(snap && snap.status === 'active' && (String(stu.class)!==String(snap.cls) || String(stu.section)!==String(snap.section))){
+      return showToast(RBFingerprint.MESSAGES.wrongGroup);
+    }
+    setAttendance(todayStr(), sid, 'present');
+    RBFingerprint.addAuditLog(state, { action:'manual-fallback', studentId:stu.id, name:stu.name, groupKey:RBFingerprint.normalizeGroupKey(stu.class, stu.stream||'', stu.section), by:ui.currentUser?ui.currentUser.username:'', detail:'Marked present manually during fingerprint session' });
+    if(_fpMgr && _fpMgr.syncMarkedId) _fpMgr.syncMarkedId(sid);
+    render();
+  });
+
+  // Student Profile Fingerprint Registration & Removal
+  const enrollBtn = document.getElementById('fp-enroll-btn');
+  if(enrollBtn) enrollBtn.onclick = async ()=>{
+    if(!_fpCryptoKey) return showToast('Unlock the biometric vault in Attendance → Fingerprint Session first');
+    const sid = enrollBtn.dataset.fpEnrollStudent;
+    const stu = state.students.find(x=>x.id===sid);
+    if(!stu) return;
+    const finger = (document.getElementById('fp-enroll-finger')||{}).value || 'Right Index';
+    const consentGiven = !!((document.getElementById('fp-enroll-consent')||{}).checked);
+    const consentBy = ((document.getElementById('fp-enroll-consent-by')||{}).value || stu.guardianName || '').trim();
+    if(!consentGiven) return showToast('Parental / guardian consent is required before registering a fingerprint.');
+    const cfg = _fpAdapterConfig();
+    if(cfg.mode !== 'demo-simulator'){
+      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
+      if(!chk.ok) return showToast(chk.error || 'Invalid Bridge URL');
+    }
+    enrollBtn.disabled = true; enrollBtn.textContent = 'Scanning finger…';
+    try{
+      const adapter = RBFingerprint.createScannerAdapter(cfg);
+      let cap;
+      if(adapter.isSimulator){
+        cap = { ok:true, template:'SIM::' + stu.id, format:'SIM' };
+      } else {
+        cap = await adapter.capture();
+      }
+      if(!cap || !cap.ok) return showToast((cap && cap.error === 'disconnected') ? RBFingerprint.MESSAGES.disconnected : RBFingerprint.MESSAGES.invalid);
+      const res = await RBFingerprint.enrollTemplate({
+        state, cryptoKey: _fpCryptoKey, student: stu, finger,
+        templateData: cap.template, templateFormat: cap.format || 'ISO',
+        consentGiven, consentBy: consentBy || 'Guardian'
+      });
+      if(!res || !res.ok) return showToast((res && res.error) || 'Could not register fingerprint');
+      await saveState(false, { immediate: true });
+      showToast(`Fingerprint registered for ${stu.name} (${finger}) ✓`);
+      render();
+    }catch(e){
+      showToast(RBFingerprint.MESSAGES.disconnected);
+    } finally {
+      enrollBtn.disabled = false; enrollBtn.textContent = 'Register Fingerprint';
+    }
+  };
+  app.querySelectorAll('[data-fp-del]').forEach(b=>b.onclick = async ()=>{
+    if(!confirm('Delete this registered fingerprint template?')) return;
+    RBFingerprint.deleteTemplate(state, b.dataset.fpDel, ui.currentUser ? ui.currentUser.username : '');
+    await saveState(false, { immediate: true });
+    render();
+  });
+}
+
+// ---------- Continuous QR Code Attendance Wiring (All Modes) ----------
+let _qrMgr = null;
+let _qrCam = null;
+let _qrCamVideo = null;
+let _qrLastRenderSig = '';
+
+function _qrStopCam(){
+  if(_qrCam){
+    try{ _qrCam.stop(); }catch(e){}
+    _qrCam = null;
+  }
+  _qrCamVideo = null;
+}
+
+function _qrBannerColors(type){
+  if(type === 'ok') return { bg:'#E6FAF1', bd:'#1FBF75', fg:'#0E7A48' };
+  if(type === 'warn') return { bg:'#FFF7E0', bd:'#FFB238', fg:'#8A5A00' };
+  if(type === 'error') return { bg:'#FFE8EC', bd:'#FF5D73', fg:'#B5243C' };
+  return { bg:'#EEECFF', bd:'#5B4FE9', fg:'#3930A8' };
+}
+
+async function _qrSaveAttendance(date, studentId, status, meta){
+  if(!state.attendance[date]) state.attendance[date] = {};
+  const prev = state.attendance[date][studentId];
+  const by = (meta && meta.by) || (ui.currentUser ? ui.currentUser.username : '');
+  const via = (meta && meta.via) || 'qr';
+  state.attendance[date][studentId] = {
+    status,
+    at: nowIso(),
+    by,
+    via,
+    idNo: (meta && meta.idNo) || ''
+  };
+  const ok = await saveState(true, { immediate: true });
+  if(!ok){
+    if(prev === undefined) delete state.attendance[date][studentId];
+    else state.attendance[date][studentId] = prev;
+    return false;
+  }
+  const stu = state.students.find(x=>x.id===studentId);
+  if(stu && window.RBNotif){
+    pushNotifSafe([RBNotif.makeNotification({
+      type: 'attendance',
+      audience: 'both',
+      title: `Attendance: ${stu.name} (PRESENT)`,
+      body: `${stu.name} (${groupLabel(stu)}) was marked present via ${via === 'qr' ? 'QR scan' : 'manual fallback'} for ${date}.`,
+      studentId: stu.id,
+      cls: stu.class,
+      stream: stu.stream || '',
+      section: stu.section,
+      refId: date,
+      by,
+      dedupeKey: `att|${date}|${stu.id}`
+    })]);
+    saveState(true);
+  }
+  return true;
+}
+
+function _qrBindManualFallback(root){
+  if(!root) return;
+  root.querySelectorAll('[data-qr-manual]').forEach(b=>b.onclick = async ()=>{
+    const sid = b.dataset.qrManual;
+    const stu = state.students.find(x=>x.id===sid);
+    if(!stu) return;
+    const snap = _qrMgr ? _qrMgr.getSnapshot() : null;
+    if(snap && snap.status === 'active' && (String(stu.class)!==String(snap.cls) || String(stu.section)!==String(snap.section) || (snap.stream && String(stu.stream||'')!==String(snap.stream)))){
+      return showToast(RBQrAtt.MESSAGES.wrongGroup);
+    }
+    b.disabled = true;
+    const ok = await _qrSaveAttendance(snap ? snap.date : todayStr(), sid, 'present', {
+      via: 'qr-manual',
+      idNo: stu.idNo || '',
+      by: ui.currentUser ? ui.currentUser.username : ''
+    });
+    if(!ok){
+      b.disabled = false;
+      return showToast(RBQrAtt.MESSAGES.dbFail);
+    }
+    if(_qrMgr){
+      _qrMgr.syncMarkedId(sid);
+      _qrPatchLiveDom(_qrMgr.getSnapshot());
+    } else {
+      render();
+    }
+    showToast(`${stu.name} marked present ✓`);
+  });
+}
+
+function _qrPatchLiveDom(snap){
+  if(ui.tab !== 'attendance' || ui.attView !== 'qr') return;
+  const liveEl = document.getElementById('qr-att-live');
+  if(!liveEl || !snap || snap.status !== 'active'){
+    render();
+    return;
+  }
+  const timerEl = document.getElementById('qr-att-timer');
+  if(timerEl) timerEl.textContent = snap.remainingText || '00:00';
+  const bannerEl = document.getElementById('qr-att-banner');
+  if(bannerEl && snap.lastBanner){
+    const bc = _qrBannerColors(snap.lastBanner.type);
+    bannerEl.style.borderColor = bc.bd;
+    bannerEl.style.background = bc.bg;
+    bannerEl.style.color = bc.fg;
+    bannerEl.textContent = snap.lastBanner.text || 'Scanning…';
+  }
+  // Patch stats and lists in-place so the live <video> preview never resets or flickers
+  const prevDetails = liveEl.querySelector('#qr-att-lists details');
+  const keepOpen = !!(prevDetails && prevDetails.open);
+  const tmp = document.createElement('div');
+  tmp.innerHTML = RBQrAtt.renderQrAttendanceHtml({
+    state, ui, classList: CLASS_LIST, sections: state.structure.sections,
+    isCoaching: isCoaching(), activeSnapshot: snap, studentsInGroup: [], esc
+  });
+  const newStats = tmp.querySelector('#qr-att-stats');
+  const oldStats = liveEl.querySelector('#qr-att-stats');
+  if(newStats && oldStats) oldStats.innerHTML = newStats.innerHTML;
+  const newLists = tmp.querySelector('#qr-att-lists');
+  const oldLists = liveEl.querySelector('#qr-att-lists');
+  if(newLists && oldLists){
+    oldLists.innerHTML = newLists.innerHTML;
+    if(keepOpen){
+      const nextDetails = oldLists.querySelector('details');
+      if(nextDetails) nextDetails.open = true;
+    }
+    _qrBindManualFallback(oldLists);
+  }
+}
+
+function _qrMakeMgr(){
+  if(_qrMgr) return _qrMgr;
+  _qrMgr = RBQrAtt.createQrSessionManager({
+    getState: () => state,
+    todayStr: () => todayStr(),
+    nowIso: () => nowIso(),
+    beepFn: typeof _fpBeep === 'function' ? _fpBeep : () => {},
+    isStudentInOtherGroup: (idNo, activeGroupKey) => {
+      const target = String(idNo || '').toUpperCase().trim();
+      if(!target) return false;
+      return (state.students || []).some(s =>
+        String(s.idNo || '').toUpperCase().trim() === target &&
+        RBQrAtt.normalizeGroupKey(s.class, s.stream || '', s.section) !== activeGroupKey
+      );
+    },
+    saveAttendanceImmediate: _qrSaveAttendance,
+    onStopCamera: _qrStopCam,
+    onUpdate: (snap) => {
+      const sig = JSON.stringify([snap && snap.status, snap && snap.present, snap && snap.unmarked, snap && snap.lastBanner && snap.lastBanner.text, snap && snap.recent && snap.recent.length]);
+      const timerEl = document.getElementById('qr-att-timer');
+      if(sig === _qrLastRenderSig && timerEl && snap && snap.status === 'active'){
+        timerEl.textContent = snap.remainingText || '00:00';
+        return;
+      }
+      _qrLastRenderSig = sig;
+      _qrPatchLiveDom(snap);
+    },
+    onComplete: async (summary) => {
+      const lbl = summary && summary.cls ? `Class ${summary.cls} ${isCoaching()?'Batch':'Sec'} ${summary.section}` : 'Class';
+      if(window.RBNotif){
+        pushNotifSafe([RBNotif.makeNotification({
+          type: 'attendance',
+          audience: 'teacher',
+          title: `QR attendance complete: ${lbl}`,
+          body: `${summary.present || 0} present, ${summary.unmarked || 0} not yet marked (${summary.reason === 'expired' ? 'timer ended' : 'closed manually'}).`,
+          cls: summary.cls || '',
+          stream: summary.stream || '',
+          section: summary.section || '',
+          by: ui.currentUser ? ui.currentUser.username : '',
+          dedupeKey: `qrsess|${todayStr()}|${summary.groupKey||''}`
+        })]);
+      }
+      await saveState(true, { immediate: true });
+      showToast(summary.reason === 'expired' ? RBQrAtt.MESSAGES.expired : RBQrAtt.MESSAGES.closed);
+      _qrLastRenderSig = '';
+      if(ui.tab === 'attendance' && ui.attView === 'qr') render();
+    }
+  });
+  return _qrMgr;
+}
+
+function _qrStartCam(){
+  if(ui.tab !== 'attendance' || ui.attView !== 'qr' || !_qrMgr || !_qrMgr.isActive()) return;
+  const videoEl = document.getElementById('qr-att-video');
+  const canvasEl = document.getElementById('qr-att-canvas');
+  if(!videoEl) return;
+  if(_qrCam && _qrCamVideo === videoEl) return;
+  _qrStopCam();
+  _qrCamVideo = videoEl;
+  _qrCam = RBQrAtt.startCameraLoop({
+    videoEl,
+    canvasEl,
+    onCode: async (raw) => {
+      if(_qrMgr && _qrMgr.isActive()) await _qrMgr.processCode(raw);
+    },
+    onError: (msg) => {
+      const b = document.getElementById('qr-att-banner');
+      if(b){
+        const bc = _qrBannerColors('error');
+        b.style.borderColor = bc.bd; b.style.background = bc.bg; b.style.color = bc.fg;
+        b.textContent = msg;
+      }
+      showToast(msg);
+    }
+  });
+}
+
+function bindQrAttEvents(app){
+  const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
+  if(!window.RBFingerprint){
+    app.querySelectorAll('[data-att-view]').forEach(b=>b.onclick = ()=>{
+      ui.attView = b.dataset.attView;
+      render();
+    });
+  }
+  on('qr-att-cls', 'onchange', e=>{ ui.qrClass = e.target.value; ui.qrStream = ''; render(); });
+  on('qr-att-stream', 'onchange', e=>{ ui.qrStream = e.target.value; render(); });
+  on('qr-att-section', 'onchange', e=>{ ui.qrSection = e.target.value; render(); });
+  on('qr-att-duration', 'onchange', e=>{ ui.qrDuration = Number(e.target.value) || RBQrAtt.DEFAULT_SESSION_MINUTES; });
+
+  on('qr-att-start-btn', 'onclick', async ()=>{
+    if(ensureIds()) await saveState(true, { immediate: true });
+    const assignments = currentAssignments();
+    const cls = String(ui.qrClass || (assignments && assignments[0] ? assignments[0].class : CLASS_LIST[0] || ''));
+    const stream = isCoaching() ? '' : String(ui.qrStream || '');
+    const section = String(ui.qrSection || (assignments && assignments[0] ? assignments[0].section : state.structure.sections[0] || 'A'));
+    if(assignments && !assignments.some(a=>String(a.class)===cls && String(a.section)===section && (!a.stream || !stream || a.stream===stream))){
+      return showToast(RBQrAtt.MESSAGES.wrongGroup);
+    }
+    const studentsInGroup = scopedPool().filter(s => String(s.class)===cls && String(s.section)===section && (!stream || String(s.stream||'')===stream));
+    if(!studentsInGroup.length) return showToast('No students found in this class and section');
+    const mgr = _qrMakeMgr();
+    const durationMinutes = Number(ui.qrDuration) || RBQrAtt.DEFAULT_SESSION_MINUTES;
+    _qrLastRenderSig = '';
+    mgr.startSession({
+      cls, stream, section, studentsInGroup,
+      durationMinutes, teacherName: ui.currentUser ? ui.currentUser.username : '', date: todayStr()
+    });
+    if(!document.getElementById('qr-att-live')) render();
+    else _qrStartCam();
+  });
+
+  on('qr-att-close-btn', 'onclick', ()=>{ if(_qrMgr) _qrMgr.closeSession('manual'); });
+
+  app.querySelectorAll('.qr-att-file').forEach(inp=>inp.onchange = async e=>{
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if(!file || !_qrMgr || !_qrMgr.isActive()) return;
+    try{
+      const text = await readQr(file);
+      if(!text) return showToast(RBQrAtt.MESSAGES.invalid);
+      await _qrMgr.processCode(text, { skipCooldown: true });
+    }catch(err){
+      showToast(RBQrAtt.MESSAGES.invalid);
+    }
+  });
+
+  const submitManualId = async () => {
+    const inp = document.getElementById('qr-att-manual-code');
+    const code = inp ? inp.value.trim() : '';
+    if(!code || !_qrMgr || !_qrMgr.isActive()) return;
+    const res = await _qrMgr.processCode(code, { skipCooldown: true });
+    if(res && res.ok && inp) inp.value = '';
+  };
+  on('qr-att-manual-go', 'onclick', submitManualId);
+  on('qr-att-manual-code', 'onkeydown', e=>{ if(e.key === 'Enter'){ e.preventDefault(); submitManualId(); } });
+
+  _qrBindManualFallback(app);
+
+  on('qr-att-print-cards', 'onclick', async ()=>{
+    if(ensureIds()) await saveState(true, { immediate: true });
+    const assignments = currentAssignments();
+    const cls = String(ui.qrClass || (assignments && assignments[0] ? assignments[0].class : CLASS_LIST[0] || ''));
+    const stream = isCoaching() ? '' : String(ui.qrStream || '');
+    const section = String(ui.qrSection || (assignments && assignments[0] ? assignments[0].section : state.structure.sections[0] || 'A'));
+    const studentsInGroup = scopedPool().filter(s => String(s.class)===cls && String(s.section)===section && (!stream || String(s.stream||'')===stream));
+    const res = RBQrAtt.openPrintableQrSheet({
+      students: studentsInGroup, institute: state.institute || {}, isCoaching: isCoaching(), esc
+    });
+    if(!res || !res.ok) showToast((res && res.error) || 'Could not open printable QR sheet');
+  });
+
+  if(ui.tab === 'attendance' && ui.attView === 'qr' && _qrMgr && _qrMgr.isActive()){
+    _qrStartCam();
+  }
+}
 </script>
 <!-- v9 coaching end -->
 </body>
