@@ -276,6 +276,18 @@
 
   .scope-banner{ background:var(--paper-dim); color:var(--primary-dark); font-size:0.82rem; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-weight:600; }
   .timestamp{ font-size:0.72rem; color:var(--ink-soft); }
+  .notif-bell-btn{ position:relative; width:38px; height:38px; border-radius:12px; border:1px solid rgba(255,255,255,0.45); background:rgba(255,255,255,0.18); color:#fff; font-size:1.1rem; display:inline-flex; align-items:center; justify-content:center; cursor:pointer; flex:none; }
+  .notif-bell-btn:hover{ background:rgba(255,255,255,0.3); }
+  .notif-badge{ position:absolute; top:-4px; right:-4px; min-width:18px; height:18px; padding:0 5px; border-radius:99px; background:#FF5D73; color:#fff; font-size:.66rem; font-weight:800; display:flex; align-items:center; justify-content:center; border:2px solid #5B4FE9; }
+  .cls-preset-row{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+  .cls-grid{ display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:6px; margin-bottom:10px; }
+  .cls-chip{ padding:8px 4px; border-radius:10px; border:1.5px solid var(--line); background:var(--paper); color:var(--ink-soft); font-weight:700; font-size:.82rem; cursor:pointer; text-align:center; }
+  .cls-chip.on{ background:var(--primary); color:#fff; border-color:var(--primary); }
+  .sub-chip-row{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+  .sub-chip{ padding:6px 10px; border-radius:99px; border:1.5px solid var(--line); background:var(--paper); color:var(--ink-soft); font-weight:600; font-size:.78rem; cursor:pointer; }
+  .sub-chip.on{ background:#0EAE9E; color:#fff; border-color:#0EAE9E; }
+  .notice-meta-row{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; align-items:center; }
+  .fpdf-card{ border:1.5px solid rgba(91,79,233,0.2); background:linear-gradient(180deg,#ffffff 0%,#f8f7ff 100%); }
 </style>
 </head>
 <body>
@@ -289,6 +301,9 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="./app-sync.js"></script>
+<script src="./app-notifications.js"></script>
+<script src="./app-pdfs.js"></script>
 
 <script>
 window.addEventListener('error', function(e){
@@ -475,7 +490,40 @@ function isTeacher(){ return ui.currentUser && ui.currentUser.role === 'teacher'
 function isCoaching(){ return state.orgType === 'coaching'; }
 
 function anyModalOpen(){
-  return !!(ui.editingStudent || ui.viewingStudentId || ui.editingTeacher || ui.editingFee || ui.waModal);
+  return !!(ui.editingStudent || ui.viewingStudentId || ui.editingTeacher || ui.editingFee || ui.waModal || ui.showNotifModal || ui.showAccountModal);
+}
+
+const syncCtrl = (window.RBSync && typeof RBSync.createSyncController === 'function')
+  ? RBSync.createSyncController({
+      debounceMs: 700,
+      getDoc: () => SCHOOL_DOC,
+      getState: () => state,
+      deleteSentinel: (typeof firebase !== 'undefined' && firebase.firestore && firebase.firestore.FieldValue) ? firebase.firestore.FieldValue.delete() : null,
+      onAfterWrite: (diff) => {
+        if(typeof publish === 'function') publish(diff).catch(console.error);
+      },
+      onError: (e) => {
+        console.error('Save failed', e);
+        ui.connectError = e && (e.code || e.message);
+        if(e && e.message === 'timeout') ui.storageAvailable = false;
+      }
+    })
+  : null;
+if(syncCtrl && syncCtrl.bindUnloadFlush) syncCtrl.bindUnloadFlush();
+
+let _seenNotifIds = new Set();
+function pushNotifSafe(items){
+  if(!window.RBNotif || !items || !items.length) return 0;
+  return RBNotif.pushNotifications(state, items);
+}
+function notifUserKey(){
+  if(!ui.currentUser) return '';
+  return (SCHOOL_DOC ? SCHOOL_DOC.id + '_' : (ui.portal && ui.portal.schoolId ? ui.portal.schoolId + '_' : '')) + ui.currentUser.id;
+}
+function persistScopedCache(){
+  if(!syncCtrl || !window.RBSync || !ui.currentUser || ui.currentUser.role === 'student' || !SCHOOL_DOC) return;
+  const snap = RBSync.buildScopedSnapshot(state, ui.currentUser);
+  if(snap) RBSync.saveLocalCache('rb-cache-' + SCHOOL_DOC.id + '-' + ui.currentUser.id, snap);
 }
 
 async function loadState(){
@@ -487,9 +535,22 @@ async function loadState(){
   render();
 }
 
-async function openSchool(userId){
-  const member = await withTimeout(db.collection('members').doc(userId).get(), 8000);
-  const doc = member.exists ? db.collection('schools').doc(member.data().schoolId) : null;
+async function openSchool(userId, preMember){
+  const memberData = preMember !== undefined ? preMember : await (async ()=>{
+    const m = await withTimeout(db.collection('members').doc(userId).get(), 8000);
+    return m.exists ? m.data() : null;
+  })();
+  const doc = memberData && memberData.schoolId ? db.collection('schools').doc(memberData.schoolId) : null;
+  if(doc && window.RBSync){
+    const cached = RBSync.loadLocalCache('rb-cache-' + memberData.schoolId + '-' + userId);
+    if(cached && Array.isArray(cached.users) && cached.users.some(u=>u.id===userId)){
+      SCHOOL_DOC = doc;
+      applyRemoteState(cached, true);
+      ui.currentUser = state.users.find(u=>u.id===userId);
+      ui.authError = ''; ui.tab = 'dashboard'; ui.teacherGroupFilter = '';
+      render();
+    }
+  }
   const snap = doc ? await withTimeout(doc.get(), 8000) : null;
   if(!snap || !snap.exists || !(snap.data().users||[]).some(u=>u.id===userId)){
     await auth.signOut();
@@ -497,42 +558,71 @@ async function openSchool(userId){
     return;
   }
   SCHOOL_DOC = doc;
-  applyRemoteState(snap.data());
+  applyRemoteState(snap.data(), true);
+  if(syncCtrl) syncCtrl.markBaseline(state);
   ui.currentUser = state.users.find(u=>u.id===userId);
+  _seenNotifIds = new Set((state.notifications||[]).map(n=>n.id));
+  persistScopedCache();
   ui.authError = ''; ui.tab = 'dashboard'; ui.teacherGroupFilter = '';
   if(unsubscribeSnapshot) unsubscribeSnapshot();
   unsubscribeSnapshot = SCHOOL_DOC.onSnapshot(snap => {
     if(!snap.exists) return;
-    if(suppressNextEcho){ suppressNextEcho = false; return; }
-    applyRemoteState(snap.data());
+    if(syncCtrl ? syncCtrl.shouldSuppressEcho() : suppressNextEcho){
+      if(!syncCtrl) suppressNextEcho = false;
+      return;
+    }
+    const prevIds = _seenNotifIds;
+    applyRemoteState(snap.data(), false);
+    if(syncCtrl) syncCtrl.markBaseline(state);
     if(!state.users.some(u=>u.id===userId)) return logout();
+    persistScopedCache();
+    if(window.RBNotif && ui.currentUser){
+      const mine = RBNotif.notificationsForStaff(state, ui.currentUser, { isCoaching: isCoaching() });
+      mine.filter(n => !prevIds.has(n.id)).slice(0, 2).forEach(n => RBNotif.maybeFireBrowserNotif(n, true));
+      _seenNotifIds = new Set((state.notifications||[]).map(n=>n.id));
+    }
     if(!anyModalOpen()) render();
   }, err => console.error('Sync error', err));
 }
 
 function applyRemoteState(data){
-  state = Object.assign({ students:[], structure:{sections:['A'],subjects:[]}, attendance:{}, users:[], institute:{name:'',address:'',phone:'',principal:'',logo:''} }, data);
+  state = Object.assign({ students:[], structure:{sections:['A'],subjects:[]}, attendance:{}, users:[], institute:{name:'',address:'',phone:'',principal:'',logo:''}, notifications:[], examRemarks:{} }, data);
   if(!state.structure) state.structure = { sections:['A'], subjects:[] };
   if(!state.structure.subjects) state.structure.subjects = [];
   if(!state.structure.sections || state.structure.sections.length===0) state.structure.sections = ['A'];
   if(!state.users) state.users = [];
   if(!state.institute) state.institute = { name:'', address:'', phone:'', principal:'', logo:'' };
+  if(!Array.isArray(state.notifications)) state.notifications = [];
+  if(!state.examRemarks || typeof state.examRemarks !== 'object') state.examRemarks = {};
   state.users.forEach(u=>{
     if(u.role==='teacher' && !u.assignments){
       u.assignments = u.class ? [{ class:u.class, stream:u.stream||'', section:u.section }] : [];
     }
   });
-  // keep currentUser pointing at the freshest copy of themselves, in case an admin edited their account
+  if(window.RBNotif){
+    state.notifications = RBNotif.pruneNotifications(state.notifications);
+  }
   if(ui.currentUser){
     const fresh = state.users.find(u=>u.id===ui.currentUser.id);
     if(fresh) ui.currentUser = fresh;
   }
 }
 
-async function saveState(silent){
+async function saveState(silent, opts){
   if(ui.storageAvailable === false){
     if(!silent) showToast('Not connected — check your internet and try again');
     return false;
+  }
+  persistScopedCache();
+  if(syncCtrl){
+    if(opts && opts.immediate){
+      const ok = await syncCtrl.flushSave(silent);
+      if(ok && !silent) showToast('Saved ✓');
+      else if(!ok && !silent) showToast('Could not save — check your connection and try again');
+      return ok;
+    }
+    if(!silent) showToast('Saved ✓');
+    return syncCtrl.scheduleSave(silent, { onLocalCache: persistScopedCache });
   }
   try{
     suppressNextEcho = true;
@@ -591,10 +681,21 @@ async function registerAdmin(username, password){
   try{
     cred = await auth.createUserWithEmailAndPassword(toEmail(username), password);
     const id = cred.user.uid;
-    await withTimeout(db.collection('members').doc(id).set({ schoolId: id }), 8000);
-    applyRemoteState({ users:[{ id, username, role:'admin' }] }); // a new, empty school
+    const memberObj = { schoolId: id };
+    await withTimeout(db.collection('members').doc(id).set(memberObj), 8000);
+    const initial = { users:[{ id, username, role:'admin' }], orgType: ui.orgType || 'school' };
+    if(initial.orgType === 'coaching'){
+      initial.structure = { sections:['A','B','C'], subjects:[] };
+      initial.feeReceipts = [];
+      initial.coachingClasses = ['11','12'];
+      initial.coachingSubjects = [];
+      initial.coachingClassFees = { '11':0, '12':0 };
+      initial.waSettings = typeof defaultWaSettings === 'function' ? defaultWaSettings() : { autoFeeMsg:true };
+      initial.auto = { daily:false, absent:true, fees:true, absentDays:3, dueDay:10, feeAfter:10 };
+    }
+    applyRemoteState(initial);
     await withTimeout(db.collection('schools').doc(id).set(state), 8000);
-    await openSchool(id);
+    await openSchool(id, memberObj);
     ui.justCreatedAdmin = true;
     return true;
   }catch(e){
@@ -604,7 +705,11 @@ async function registerAdmin(username, password){
   }
 }
 
-function logout(){
+async function logout(){
+  if(syncCtrl) await syncCtrl.flushSave(true).catch(()=>{});
+  try{
+    Object.keys(localStorage).forEach(k=>{ if(k.startsWith('rb-cache-')) localStorage.removeItem(k); });
+  }catch(e){}
   auth.signOut().then(()=>location.reload()); // reload so nothing from this school stays in memory
 }
 
@@ -760,6 +865,22 @@ function setAttendance(date, studentId, status){
       at: nowIso(),
       by: ui.currentUser ? ui.currentUser.username : ''
     };
+    const stu = state.students.find(x=>x.id===studentId);
+    if(stu && window.RBNotif){
+      pushNotifSafe([RBNotif.makeNotification({
+        type: 'attendance',
+        audience: 'both',
+        title: `Attendance: ${stu.name} (${status.toUpperCase()})`,
+        body: `${stu.name} (${groupLabel(stu)}) was marked ${status} for ${date}.`,
+        studentId: stu.id,
+        cls: stu.class,
+        stream: stu.stream || '',
+        section: stu.section,
+        refId: date,
+        by: ui.currentUser ? ui.currentUser.username : '',
+        dedupeKey: `att|${date}|${stu.id}`
+      })]);
+    }
   }
   saveState(true);
   render();
@@ -957,6 +1078,7 @@ function render(){
         </div>
       </div>
       <div class="right-controls">
+        ${window.RBNotif && ui.currentUser ? RBNotif.bellButtonHtml(RBNotif.unreadCount(RBNotif.notificationsForStaff(state, ui.currentUser, { isCoaching: isCoaching() }), notifUserKey())) : ''}
         <button class="account-icon-btn" data-open-account="1" title="Account">${accountInitial()}</button>
       </div>
     </header>
@@ -977,6 +1099,7 @@ function render(){
     ${ui.editingTeacher ? renderTeacherModal() : ''}
     ${ui.editingFee ? renderFeeQuickModal() : ''}
     ${ui.showAccountModal ? renderAccountModal() : ''}
+    ${ui.showNotifModal && window.RBNotif ? RBNotif.renderNotificationsModal({ list: RBNotif.notificationsForStaff(state, ui.currentUser, { isCoaching: isCoaching() }), userKey: notifUserKey(), isCoaching: isCoaching(), isAdmin: isAdmin(), filter: ui.notifFilter || 'all', esc }) : ''}
   `;
   attachHandlers();
 }
@@ -1338,14 +1461,14 @@ function renderInstituteTab(){
 function renderInstituteOnboarding(){
   const inst = state.institute || { name:'', address:'', phone:'', principal:'', logo:'' };
   if(isCoaching()){
+    const selClasses = (typeof selectedCoachingClasses === 'function') ? selectedCoachingClasses() : ['11','12'];
+    const selSubjects = Array.isArray(state.coachingSubjects) ? state.coachingSubjects : [];
     const cf = state.coachingClassFees || {};
-    const fee11 = cf['11'] || state.coachingDefaultFee || '';
-    const fee12 = cf['12'] || state.coachingDefaultFee || '';
     return `
       <div class="auth-wrap">
         <div class="auth-card">
           <h1>Set up your coaching center</h1>
-          <div class="sub">Quick setup for your tuition / coaching center — Class 11 &amp; 12 attendance, separate fees, PDF reports, and WhatsApp receipts.</div>
+          <div class="sub">Pick the classes (1–12) and subjects you teach — the app will only show those classes and subjects.</div>
           <div class="photo-upload-row">
             <img class="photo-preview square" src="${inst.logo || ''}" style="${inst.logo?'':'visibility:hidden;'}">
             <div>
@@ -1357,12 +1480,14 @@ function renderInstituteOnboarding(){
           <div class="field"><label>Coaching / Tuition name</label><input id="onb-name" value="${esc(inst.name)}" placeholder="e.g. Sharma Maths Coaching"></div>
           <div class="field"><label>Owner / Tutor name</label><input id="onb-principal" value="${esc(inst.principal)}" placeholder="Your name"></div>
           <div class="field"><label>Phone number</label><input id="onb-phone" value="${esc(inst.phone)}" placeholder="Contact / WhatsApp number"></div>
-          <div class="grid cols-2">
-            <div class="field"><label>Class 11 fee ₹ / month</label><input type="number" id="onb-fee-11" value="${esc(fee11)}" min="0" placeholder="e.g. 1500"></div>
-            <div class="field"><label>Class 12 fee ₹ / month</label><input type="number" id="onb-fee-12" value="${esc(fee12)}" min="0" placeholder="e.g. 2000"></div>
+          ${typeof renderCoachingClassSubjectPickerHtml === 'function' ? renderCoachingClassSubjectPickerHtml('onb', selClasses, selSubjects) : ''}
+          <div class="field"><label>Default monthly fee per selected class (₹)</label>
+            <div class="grid cols-2">
+              ${selClasses.map(c=>`<div class="field" style="margin-bottom:4px;"><label>Class ${esc(c)} ₹/mo</label><input type="number" data-onb-fee="${esc(c)}" value="${esc(cf[c] || state.coachingDefaultFee || '')}" min="0" placeholder="e.g. ${Number(c)>=11?1500:1000}"></div>`).join('')}
+            </div>
           </div>
           <div class="field"><label>Address (optional)</label><input id="onb-address" value="${esc(inst.address)}" placeholder="Center address"></div>
-          <div class="hint" style="margin:-4px 0 12px;">Classes <strong>11 &amp; 12</strong> with Batches <strong>A, B, C</strong> will be ready. You can set up separate <strong>WhatsApp groups for each batch</strong> under <strong>Auto Msg</strong>.</div>
+          <div class="hint" style="margin:-4px 0 12px;">Batches <strong>A, B, C</strong> will be ready. You can edit classes, subjects, and batch WhatsApp groups anytime under <strong>Auto Msg</strong>.</div>
           <button class="btn amber full" id="onb-continue">Continue to dashboard</button>
         </div>
       </div>
@@ -1403,6 +1528,21 @@ function attachInstituteOnboardingHandlers(){
       });
     });
   }
+  if(isCoaching() && typeof bindCoachingClassSubjectPicker === 'function'){
+    const syncOnbHeader = ()=>{
+      const nm = document.getElementById('onb-name'), pr = document.getElementById('onb-principal'), ph = document.getElementById('onb-phone'), ad = document.getElementById('onb-address');
+      state.institute = Object.assign({name:'',address:'',phone:'',principal:'',logo:''}, state.institute, {
+        name: nm ? nm.value : (state.institute||{}).name||'',
+        principal: pr ? pr.value : (state.institute||{}).principal||'',
+        phone: ph ? ph.value : (state.institute||{}).phone||'',
+        address: ad ? ad.value : (state.institute||{}).address||''
+      });
+      document.querySelectorAll('[data-onb-fee]').forEach(inp=>{
+        state.coachingClassFees = Object.assign({}, state.coachingClassFees || {}, { [inp.dataset.onbFee]: Math.max(0, parseFloat(inp.value)||0) });
+      });
+    };
+    bindCoachingClassSubjectPicker('onb', syncOnbHeader);
+  }
   const continueBtn = document.getElementById('onb-continue');
   if(continueBtn){
     continueBtn.addEventListener('click', async ()=>{
@@ -1414,19 +1554,20 @@ function attachInstituteOnboardingHandlers(){
         logo: (state.institute && state.institute.logo) || ''
       };
       if(isCoaching()){
-        const f11 = document.getElementById('onb-fee-11');
-        const f12 = document.getElementById('onb-fee-12');
-        state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {}, {
-          '11': f11 && f11.value !== '' ? Math.max(0, parseFloat(f11.value)||0) : Number((state.coachingClassFees||{})['11'])||0,
-          '12': f12 && f12.value !== '' ? Math.max(0, parseFloat(f12.value)||0) : Number((state.coachingClassFees||{})['12'])||0
+        const nextFees = Object.assign({}, state.coachingClassFees || {});
+        document.querySelectorAll('[data-onb-fee]').forEach(inp=>{
+          if(inp.value !== '') nextFees[inp.dataset.onbFee] = Math.max(0, parseFloat(inp.value)||0);
         });
+        state.coachingClassFees = nextFees;
+        if(!Array.isArray(state.coachingClasses) || !state.coachingClasses.length) state.coachingClasses = ['11','12'];
+        applyType();
         state.waSettings = Object.assign(defaultWaSettings(), state.waSettings || {});
         if(!state.structure.sections || state.structure.sections.length<=1){
           state.structure.sections = ['A','B','C'];
         }
       }
       continueBtn.disabled = true; continueBtn.textContent = 'Saving…';
-      await saveState(true);
+      await saveState(true, { immediate: true });
       ui.justCreatedAdmin = false;
       render();
     });
@@ -1540,7 +1681,7 @@ function renderFeesTab(){
               <td>${money(paid)}</td>
               <td>${money(due)}</td>
               <td class="row-actions">
-                ${(rec.status==='paid' || rec.status==='partial') ? `<button data-wa-fee="${s.id}::${esc(month)}" title="Send WhatsApp receipt">💬 WA</button>` : ''}
+                ${isCoaching() && (rec.status==='paid' || rec.status==='partial') ? `<button data-wa-fee="${s.id}::${esc(month)}" title="Send WhatsApp receipt">💬 WA</button>` : ''}
                 <button data-quick-fee="${s.id}">Edit</button>
               </td>
             </tr>`;
@@ -1549,6 +1690,7 @@ function renderFeesTab(){
         </div>
       `}
     </div>
+    ${!isCoaching() && window.RBPdfs ? RBPdfs.renderFeesPdfPanelHtml({ isCoaching: false, classList: CLASS_LIST, sections: state.structure.sections, students: list, defaultClass: f.class, defaultSection: f.section, defaultMonth: month, defaultDate: todayStr(), period: ui.fpdfPeriod || 'month' }) : ''}
   `;
 }
 
@@ -1699,9 +1841,27 @@ function setFeeForMonth(studentId, month, amount, status, paidAmount){
   if(!s) return;
   if(!s.fees) s.fees = [];
   const paid = status==='paid' ? amount : (status==='partial' ? paidAmount : 0);
-  const rec = { month, amount, status, paidAmount: paid };
   const idx = s.fees.findIndex(f=>f.month===month);
+  const prev = idx>-1 ? s.fees[idx] : null;
+  const paidAt = status==='unpaid' ? '' : ((prev && prev.status===status && prev.paidAmount===paid && prev.paidAt) ? prev.paidAt : todayStr());
+  const rec = { month, amount, status, paidAmount: paid };
+  if(paidAt) rec.paidAt = paidAt;
   if(idx>-1) s.fees[idx] = rec; else s.fees.push(rec);
+  if(window.RBNotif){
+    pushNotifSafe([RBNotif.makeNotification({
+      type: 'fee',
+      audience: 'both',
+      title: `Fee ${feeStatusLabel(status)}: ${s.name}`,
+      body: `${s.name} (${groupLabel(s)}) · ${formatMonth(month)} · ${money(paid)} / ${money(amount)} (${feeStatusLabel(status)}).`,
+      studentId: s.id,
+      cls: s.class,
+      stream: s.stream || '',
+      section: s.section,
+      refId: month,
+      by: ui.currentUser ? ui.currentUser.username : '',
+      dedupeKey: `fee|${month}|${s.id}`
+    })]);
+  }
   saveState(true);
 }
 function removeFeeRecord(studentId, month){
@@ -1749,7 +1909,7 @@ function renderStudentModal(){
           <h2>${isNew?'Add student':'Edit student'}</h2>
 
           <div class="grid cols-2">
-            <div class="field"><label>Class</label><select id="f-class">${classOptions(s.class || '11')}</select></div>
+            <div class="field"><label>Class</label><select id="f-class">${classOptions(CLASS_LIST.includes(String(s.class)) ? String(s.class) : (CLASS_LIST[0] || '11'))}</select></div>
             <div class="field">
               <label>Batch</label>
               <input id="f-section" list="section-list" value="${esc(s.section)}" placeholder="e.g. A, B or C">
@@ -1767,6 +1927,16 @@ function renderStudentModal(){
             <div class="field"><label>Parent name (optional)</label><input id="f-guardian" value="${esc(s.guardianName)}" placeholder="Parent / guardian"></div>
             <div class="field"><label>Monthly fee ₹ (optional)</label><input type="number" id="f-monthly-fee" value="${esc(s.monthlyFee||'')}" min="0" placeholder="e.g. 1500"></div>
           </div>
+
+          ${Array.isArray(state.coachingSubjects) && state.coachingSubjects.length ? `
+          <div class="field"><label>Subjects</label>
+            <div class="sub-chip-row">
+              ${state.coachingSubjects.map(sub=>{
+                const chk = (s.subjects||[]).includes(sub) || (isNew && state.coachingSubjects.length <= 4);
+                return `<label class="sub-chip ${chk?'on':''}" style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" class="f-subject" value="${esc(sub)}" ${chk?'checked':''} style="width:auto;margin:0;">${esc(sub)}</label>`;
+              }).join('')}
+            </div>
+          </div>` : ''}
 
           <label>Colour tag</label>
           <div class="swatch-row">
@@ -1936,7 +2106,7 @@ function renderStudentProfileModal(){
         <h3>${coaching ? 'Student details' : 'Biodata'}</h3>
         <div class="biodata-view" style="margin-bottom:10px;">
           <div><div class="k">Parent / guardian</div>${s.guardianName?esc(s.guardianName):'—'}</div>
-          <div><div class="k">Phone / WhatsApp</div>${s.contact?esc(s.contact):'—'}</div>
+          <div><div class="k">${coaching ? 'Phone / WhatsApp' : 'Phone / Contact'}</div>${s.contact?esc(s.contact):'—'}</div>
           ${coaching ? `
             <div><div class="k">Monthly fee</div>${s.monthlyFee ? money(s.monthlyFee) : '—'}</div>
           ` : `
@@ -1957,7 +2127,10 @@ function renderStudentProfileModal(){
             ${fs.partialCount>0 ? `<span class="pill leave">${fs.partialCount} partial</span> ` : ''}
             ${fs.totalDue>0 ? `Total due: <strong style="color:var(--coral);">${money(fs.totalDue)}</strong>` : (fs.records>0 ? '<strong style="color:var(--green);">Fully paid</strong>' : 'No fee records yet.')}
           </p>
-          ${coaching ? `<button class="btn teal small" data-quick-fee-from-profile="${s.id}" style="margin-bottom:10px;">+ Record fee &amp; send WhatsApp</button>` : ''}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            ${coaching ? `<button class="btn teal small" data-quick-fee-from-profile="${s.id}">+ Record fee &amp; send WhatsApp</button>` : ''}
+            <button type="button" class="btn secondary small" data-dl-student-fee-pdf="${s.id}">📄 Fee Statement PDF</button>
+          </div>
           ${sortedFees.length ? `
           <div class="table-wrap" style="margin-bottom:16px;">
           <table>
@@ -1967,7 +2140,7 @@ function renderStudentProfileModal(){
           </div>` : ''}
           `;
         })()}
-        ${!coaching ? `
+        ${(!coaching || (s.subjects && s.subjects.length)) ? `
         <h3>Subjects</h3>
         <div class="subject-tags" style="margin-bottom:16px;">
           ${(s.subjects && s.subjects.length) ? s.subjects.map(sub=>`<span class="subject-tag">${esc(sub)}</span>`).join('') : `<span style="font-size:0.85rem; color:var(--ink-soft);">No subjects recorded.</span>`}
@@ -2220,6 +2393,7 @@ function attachHandlers(){
         return;
       }
       const f = { month, amount, status, paidAmount };
+      if(status !== 'unpaid') f.paidAt = todayStr();
       feeDraft.push(f);
 
       const box = document.getElementById('fee-rows');
@@ -2278,7 +2452,7 @@ function attachHandlers(){
         stream: isCoaching() ? '' : stream,
         section: section,
         color: valOrEmpty('f-color') || COLOR_PALETTE[0],
-        subjects: isCoaching() ? (existing ? existing.subjects||[] : []) : Array.from(subjectEls).map(x=>x.value),
+        subjects: (isCoaching() && !(Array.isArray(state.coachingSubjects) && state.coachingSubjects.length)) ? (existing ? existing.subjects||[] : []) : Array.from(subjectEls).map(x=>x.value),
         fees: feeDraft.slice(),
         photo: isCoaching() ? (existing ? existing.photo||'' : '') : photoDraft,
         guardianName: valOrEmpty('f-guardian'),
@@ -2616,7 +2790,101 @@ input:focus,select:focus{box-shadow:0 0 0 4px rgba(91,79,233,.18)}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 <script>
-const TYPES = { school:['🏫 School',12,'Class','Classes'], college:['🎓 College',5,'Year','Years'], institute:['🏛️ Institute',6,'Batch','Batches'], coaching:['📖 Tuition / Coaching',2,'Class','Classes'] };
+const TYPES = { school:['🏫 School',12,'Class','Classes'], college:['🎓 College',5,'Year','Years'], institute:['🏛️ Institute',6,'Batch','Batches'], coaching:['📖 Tuition / Coaching',12,'Class','Classes'] };
+const ALL_COACHING_CLASSES = ['1','2','3','4','5','6','7','8','9','10','11','12'];
+const COACHING_SUBJECT_PRESETS = ['Maths','Physics','Chemistry','Biology','English','Hindi','Science','Social Science','Accounts','Economics','Business Studies','Computer Science'];
+function selectedCoachingClasses(){
+  const raw = Array.isArray(state.coachingClasses) && state.coachingClasses.length ? state.coachingClasses : ['11','12'];
+  const clean = [...new Set(raw.map(c=>String(c).trim()).filter(c=>ALL_COACHING_CLASSES.includes(c)))];
+  clean.sort((a,b)=>Number(a)-Number(b));
+  return clean.length ? clean : ['11','12'];
+}
+function renderCoachingClassSubjectPickerHtml(prefix, selClasses, selSubjects){
+  const clsSet = new Set((selClasses||[]).map(String));
+  const subList = Array.isArray(selSubjects) ? selSubjects : [];
+  const allSubs = [...new Set([...COACHING_SUBJECT_PRESETS, ...subList])];
+  const presets = [['1–12',1,12],['1–10',1,10],['6–12',6,12],['8–12',8,12],['9–12',9,12],['10–12',10,12],['11–12',11,12]];
+  return `
+    <div class="field">
+      <label>Classes you teach (tap presets or individual classes)</label>
+      <div class="cls-preset-row">
+        ${presets.map(([lbl,lo,hi])=>`<button type="button" class="btn secondary small" data-cp-range="${prefix}::${lo}::${hi}" style="padding:5px 9px;font-size:.75rem;">${lbl}</button>`).join('')}
+      </div>
+      <div class="cls-grid">
+        ${ALL_COACHING_CLASSES.map(c=>`<button type="button" class="cls-chip ${clsSet.has(c)?'on':''}" data-cp-cls="${prefix}::${c}">${c}</button>`).join('')}
+      </div>
+      <div class="hint">Currently showing: <strong>${clsSet.size ? 'Class ' + [...clsSet].sort((a,b)=>+a-+b).join(', ') : 'None'}</strong></div>
+    </div>
+    <div class="field">
+      <label>Subjects you teach (optional)</label>
+      <div class="sub-chip-row">
+        ${allSubs.map(sub=>`<button type="button" class="sub-chip ${subList.includes(sub)?'on':''}" data-cp-sub="${prefix}::${esc(sub)}">${subList.includes(sub)?'✓ ':''}${esc(sub)}</button>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px;">
+        <input id="${prefix}-custom-sub" placeholder="Add another subject (e.g. Sanskrit)">
+        <button type="button" class="btn secondary small" id="${prefix}-add-sub" style="white-space:nowrap;">+ Add</button>
+      </div>
+    </div>
+  `;
+}
+function bindCoachingClassSubjectPicker(prefix, beforeRender){
+  const runBefore = () => { if(typeof beforeRender === 'function') beforeRender(); };
+  document.querySelectorAll(`[data-cp-range^="${prefix}::"]`).forEach(btn=>{
+    btn.onclick = ()=>{
+      runBefore();
+      const [, lo, hi] = btn.dataset.cpRange.split('::');
+      const next = [];
+      for(let i = Number(lo); i <= Number(hi); i++) next.push(String(i));
+      state.coachingClasses = next;
+      applyType();
+      render();
+    };
+  });
+  document.querySelectorAll(`[data-cp-cls^="${prefix}::"]`).forEach(btn=>{
+    btn.onclick = ()=>{
+      runBefore();
+      const cls = btn.dataset.cpCls.split('::')[1];
+      const cur = selectedCoachingClasses();
+      const idx = cur.indexOf(cls);
+      if(idx > -1){
+        if(cur.length <= 1) return showToast('Select at least one class');
+        cur.splice(idx, 1);
+      } else {
+        cur.push(cls);
+      }
+      state.coachingClasses = cur.sort((a,b)=>Number(a)-Number(b));
+      applyType();
+      render();
+    };
+  });
+  document.querySelectorAll(`[data-cp-sub^="${prefix}::"]`).forEach(btn=>{
+    btn.onclick = ()=>{
+      runBefore();
+      const sub = btn.dataset.cpSub.slice(prefix.length + 2);
+      const cur = Array.isArray(state.coachingSubjects) ? [...state.coachingSubjects] : [];
+      const idx = cur.indexOf(sub);
+      if(idx > -1) cur.splice(idx, 1); else cur.push(sub);
+      state.coachingSubjects = cur;
+      state.structure.subjects = [...new Set([...(state.structure.subjects||[]), ...cur])];
+      render();
+    };
+  });
+  const addBtn = document.getElementById(`${prefix}-add-sub`);
+  const addInput = document.getElementById(`${prefix}-custom-sub`);
+  if(addBtn && addInput){
+    addBtn.onclick = ()=>{
+      runBefore();
+      const name = addInput.value.trim();
+      if(!name) return showToast('Enter a subject name');
+      const cur = Array.isArray(state.coachingSubjects) ? [...state.coachingSubjects] : [];
+      if(!cur.includes(name)) cur.push(name);
+      state.coachingSubjects = cur;
+      if(!state.structure.subjects.includes(name)) state.structure.subjects.push(name);
+      addInput.value = '';
+      render();
+    };
+  }
+}
 function defaultWaSettings(){
   return {
     groupName:'', groupLink:'', autoFeeMsg:true,
@@ -2627,7 +2895,7 @@ function defaultWaSettings(){
 function applyType(){
   const t = TYPES[state.orgType] ? state.orgType : 'school';
   if(state.orgType === 'coaching'){
-    CLASS_LIST.splice(0, CLASS_LIST.length, '11', '12');
+    CLASS_LIST.splice(0, CLASS_LIST.length, ...selectedCoachingClasses());
     STREAM_CLASSES.splice(0, STREAM_CLASSES.length);
   } else {
     CLASS_LIST.splice(0, CLASS_LIST.length, ...Array.from({length:TYPES[t][1]}, (_,i)=>String(i+1)));
@@ -2638,7 +2906,13 @@ const baseApply = applyRemoteState;
 applyRemoteState = d => {
   baseApply(d);
   state.feeReceipts ||= [];
-  state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {});
+  if(state.orgType === 'coaching'){
+    state.coachingClasses = selectedCoachingClasses();
+    if(!Array.isArray(state.coachingSubjects)) state.coachingSubjects = [];
+  }
+  const feeDefaults = {};
+  (state.orgType === 'coaching' ? state.coachingClasses : ['11','12']).forEach(c=>{ feeDefaults[c] = 0; });
+  state.coachingClassFees = Object.assign(feeDefaults, state.coachingClassFees || {});
   state.waSettings = Object.assign(defaultWaSettings(), state.waSettings || {});
   state.waSettings.batchGroups = Object.assign({ A:{ name:'', link:'' }, B:{ name:'', link:'' }, C:{ name:'', link:'' } }, state.waSettings.batchGroups || {});
   if(state.orgType === 'coaching' && state.auto && state.auto.daily !== false){
@@ -2649,18 +2923,7 @@ applyRemoteState = d => {
 const baseRegister = registerAdmin;
 registerAdmin = async (u,p) => {
   const ok = await baseRegister(u,p);
-  if(ok){
-    state.orgType = ui.orgType || 'school';
-    if(state.orgType === 'coaching'){
-      state.structure.sections = ['A','B','C'];
-      state.feeReceipts = [];
-      state.coachingClassFees = { '11':0, '12':0 };
-      state.waSettings = defaultWaSettings();
-      state.auto = { daily:false, absent:true, fees:true, absentDays:3, dueDay:10, feeAfter:10 };
-    }
-    applyType();
-    await saveState(true);
-  }
+  if(ok) applyType();
   return ok;
 };
 
@@ -2771,42 +3034,140 @@ render = function(){
 <script>
 ui.draft = {};
 const withLists = applyRemoteState;
-applyRemoteState = d => { withLists(d); state.exams ||= []; state.marks ||= {}; state.notices ||= []; };
+applyRemoteState = d => {
+  withLists(d);
+  state.exams ||= [];
+  state.marks ||= {};
+  state.notices ||= [];
+  if(window.RBNotif){
+    const pr = RBNotif.pruneExpiredNotices(state.notices, todayStr());
+    if(pr.removed.length){
+      state.notices = pr.kept;
+      if(isAdmin() && SCHOOL_DOC){
+        pr.removed.forEach(n=>{ if(n && n.fileId) db.collection('files').doc(n.fileId).delete().catch(()=>{}); });
+      }
+    }
+  }
+};
 const isStaff = () => !!ui.currentUser && ui.currentUser.role !== 'student';
 const val = (k, saved='') => esc(ui.draft[k] ?? saved);
 const box = (k, attrs, saved) => `<input data-d="${esc(k)}" value="${val(k, saved)}" ${attrs}>`;
 
 // each student login reads only its own copy (portals/{id}), never the whole school
-let portalData = s => ({ schoolId:SCHOOL_DOC.id, school:(state.institute||{}).name||'', student:{ idNo:s.idNo||'', name:s.name, rollNo:s.rollNo, group:groupLabel(s), loginName:s.loginName||'' }, attendance:studentAttendanceHistory(s.id).map(h=>({ date:h.date, status:h.status })), fees:s.fees||[], exams:state.exams, marks:Object.fromEntries(state.exams.map(e=>[e.id, (state.marks[e.id]||{})[s.id]||null])), notices:state.notices });
+let portalData = s => {
+  const activeNotices = window.RBNotif
+    ? RBNotif.pruneExpiredNotices(state.notices||[], todayStr()).kept.filter(n => RBNotif.noticeVisibleToStudent(n, s))
+    : (state.notices||[]);
+  const pNotifs = window.RBNotif
+    ? RBNotif.notificationsForStudent({ notifications: state.notifications||[], notices: state.notices||[] }, s, { isCoaching: isCoaching() })
+    : [];
+  const base = {
+    schoolId: SCHOOL_DOC.id,
+    school: (state.institute||{}).name||'',
+    orgType: state.orgType || 'school',
+    student: { id:s.id, idNo:s.idNo||'', name:s.name, rollNo:isCoaching()?'':s.rollNo, class:s.class, section:s.section, stream:s.stream||'', group:groupLabel(s), loginName:s.loginName||'', subjects:s.subjects||[], guardianName:s.guardianName||'', contact:s.contact||'' },
+    attendance: studentAttendanceHistory(s.id).map(h=>({ date:h.date, status:h.status })),
+    fees: s.fees||[],
+    notices: activeNotices,
+    notifications: pNotifs
+  };
+  if(!isCoaching()){
+    base.exams = state.exams || [];
+    base.marks = Object.fromEntries((state.exams||[]).map(e=>[e.id, (state.marks[e.id]||{})[s.id]||null]));
+    base.examRemarks = Object.fromEntries((state.exams||[]).map(e=>[e.id, ((state.examRemarks||{})[e.id]||{})[s.id]||'']));
+  } else {
+    base.exams = [];
+    base.marks = {};
+  }
+  return base;
+};
 const sent = {};
-async function publish(){
+async function publish(diff){
   if(!SCHOOL_DOC || !isStaff()) return;
-  await Promise.all(state.students.flatMap(s=>[s.loginId, s.card && s.card.uid].filter(Boolean).map(id=>[s,id])).map(async ([s,id])=>{
+  const schoolId = SCHOOL_DOC.id;
+  let targets = state.students;
+  if(diff && diff.hasChanges){
+    const changedSet = new Set(diff.changedStudentIds || []);
+    const touchesAll = diff.useSet || (diff.noticeOrExamOrHolidayChanged && !Array.isArray(diff.touchedClasses)) || (diff.changedTopKeys||[]).some(k=>['institute','orgType','structure'].includes(k));
+    if(!touchesAll){
+      const clsSet = Array.isArray(diff.touchedClasses) ? new Set(diff.touchedClasses.map(String)) : null;
+      if(changedSet.size || (clsSet && clsSet.size)){
+        targets = state.students.filter(s => changedSet.has(s.id) || (clsSet && clsSet.has(String(s.class))));
+      } else if((diff.changedTopKeys||[]).every(k=>['waSettings','auto','feeReceipts','coachingClassFees','coachingClasses','coachingSubjects','sent','users'].includes(k))){
+        return;
+      }
+    }
+  }
+  await Promise.all(targets.flatMap(s=>[s.loginId, s.card && s.card.uid].filter(Boolean).map(id=>[s,id])).map(async ([s,id])=>{
     const data = portalData(s);
-    const json = JSON.stringify(data);
-    if(sent[id]===json) return;
-    await db.collection('portals').doc(id).set(data);
-    sent[id] = json;
+    if(window.RBSync){
+      const chk = RBSync.shouldWritePortal(schoolId, id, data);
+      if(!chk.write){
+        if(syncCtrl) syncCtrl.recordPortalStat(false);
+        return;
+      }
+      await db.collection('portals').doc(id).set(data);
+      RBSync.markPortalWritten(schoolId, id, chk.hash);
+      if(syncCtrl) syncCtrl.recordPortalStat(true);
+    } else {
+      const json = JSON.stringify(data);
+      if(sent[id]===json) return;
+      await db.collection('portals').doc(id).set(data);
+      sent[id] = json;
+    }
   }));
 }
 const baseSaveAll = saveState;
-saveState = async silent => { const ok = await baseSaveAll(silent); if(ok) publish().catch(console.error); return ok; };
+saveState = async (silent, opts) => {
+  const ok = await baseSaveAll(silent, opts);
+  if(ok && !syncCtrl) publish().catch(console.error);
+  return ok;
+};
 const baseSaveStudent = saveStudent;
 saveStudent = d => { const o = state.students.find(x=>x.id===d.id); if(o && o.loginId) Object.assign(d, { loginId:o.loginId, loginName:o.loginName }); baseSaveStudent(d); };
 const baseDeleteStudent = deleteStudent;
 deleteStudent = id => {
   const o = state.students.find(x=>x.id===id); baseDeleteStudent(id);
-  if(o && o.loginId && !state.students.some(x=>x.id===id)){ db.collection('portals').doc(o.loginId).delete().catch(console.error); if(isAdmin()) db.collection('members').doc(o.loginId).delete().catch(console.error); }
+  if(o && o.loginId && !state.students.some(x=>x.id===id)){
+    db.collection('portals').doc(o.loginId).delete().catch(console.error);
+    if(window.RBSync && SCHOOL_DOC) RBSync.removePortalHash(SCHOOL_DOC.id, o.loginId);
+    if(isAdmin()) db.collection('members').doc(o.loginId).delete().catch(console.error);
+  }
 };
 const baseOpen = openSchool;
-openSchool = async id => {
-  const m = await db.collection('members').doc(id).get();
-  if(!m.exists || m.data().role!=='student'){ await baseOpen(id); publish().catch(console.error); return; }
+let _seenPortalNotifIds = new Set();
+openSchool = async (id, preMember) => {
+  const memberData = preMember !== undefined ? preMember : await (async ()=>{
+    const m = await db.collection('members').doc(id).get();
+    return m.exists ? m.data() : null;
+  })();
+  if(!memberData || memberData.role!=='student'){
+    await baseOpen(id, memberData);
+    return;
+  }
+  if(window.RBSync){
+    const cp = RBSync.loadLocalCache('rb-cache-portal-' + id);
+    if(cp && cp.student){ ui.portal = cp; ui.currentUser = { id, role:'student', username:cp.student.loginName }; ui.tab = 'home'; render(); }
+  }
   const p = await db.collection('portals').doc(id).get();
   if(!p.exists){ await auth.signOut(); ui.authError = 'This account has been removed.'; return; }
-  ui.portal = p.data(); ui.currentUser = { id, role:'student', username:ui.portal.student.loginName }; ui.tab = 'home'; ui.authError = '';
+  ui.portal = p.data();
+  _seenPortalNotifIds = new Set((ui.portal.notifications||[]).map(n=>n.id));
+  if(window.RBSync) RBSync.saveLocalCache('rb-cache-portal-' + id, ui.portal);
+  ui.currentUser = { id, role:'student', username:ui.portal.student.loginName }; ui.tab = 'home'; ui.authError = '';
   if(unsubscribeSnapshot) unsubscribeSnapshot();
-  unsubscribeSnapshot = db.collection('portals').doc(id).onSnapshot(s=>{ if(s.exists){ ui.portal = s.data(); render(); } });
+  unsubscribeSnapshot = db.collection('portals').doc(id).onSnapshot(s=>{
+    if(!s.exists) return;
+    const prev = _seenPortalNotifIds;
+    ui.portal = s.data();
+    if(window.RBSync) RBSync.saveLocalCache('rb-cache-portal-' + id, ui.portal);
+    if(window.RBNotif){
+      const fresh = (ui.portal.notifications||[]).filter(n=>!prev.has(n.id));
+      fresh.slice(0,2).forEach(n=>RBNotif.maybeFireBrowserNotif(n, true));
+      _seenPortalNotifIds = new Set((ui.portal.notifications||[]).map(n=>n.id));
+    }
+    render();
+  });
 };
 async function makeLogin(s, name, pass){
   name = (name||'').trim();
@@ -2845,23 +3206,58 @@ function marksCards(exams, marksOf){
   if(!cards) return '<div class="card"><div class="hint">No marks yet</div></div>';
   return `<div class="card"><h2>Average by exam</h2>${byExam.join('')}<h3 style="margin-top:14px">Average by subject</h3>${Object.entries(subj).map(([k,a])=>pbar(k, avg(a)+'%', avg(a))).join('')}</div>${cards}`;
 }
-const noticeCard = (n, extra='') => `<div class="card"><h3>${esc(n.title)}</h3>${n.date?`<span class="pill leave">📅 ${esc(n.date)}</span>`:''}<p style="margin:8px 0">${esc(n.body)}</p>${n.fileId?`<button class="btn secondary full" data-file="${esc(n.fileId)}">📎 ${esc(n.fileName)}</button>`:''}<div class="sign"><b>${esc(n.sign||n.by)}</b><small>${esc(n.role||'Posted by')}</small></div>${extra}</div>`;
+const noticeCard = (n, extra='') => {
+  const aud = window.RBNotif ? RBNotif.noticeAudienceLabel(n) : '';
+  const exp = n.expiresAt ? `⏳ Auto-deletes ${esc(n.expiresAt)}` : '';
+  return `<div class="card"><h3>${esc(n.title)}</h3><div class="notice-meta-row">${n.date?`<span class="pill leave">📅 ${esc(n.date)}</span>`:''}${aud?`<span class="pill present">🎯 ${esc(aud)}</span>`:''}${exp?`<span class="pill unmarked">${exp}</span>`:''}</div><p style="margin:8px 0">${esc(n.body)}</p>${n.fileId?`<button class="btn secondary full" data-file="${esc(n.fileId)}">📎 ${esc(n.fileName)}</button>`:''}<div class="sign"><b>${esc(n.sign||n.by)}</b><small>${esc(n.role||'Posted by')}</small></div>${extra}</div>`;
+};
 
 function renderPortal(){
   const app = document.getElementById('app'), p = ui.portal, h = p.attendance, due = feeSummary({ fees:p.fees }).totalDue;
+  const pCoaching = p.orgType === 'coaching';
   const n = k => h.filter(x=>x.status===k).length, pct = h.length ? Math.round(100*n('present')/h.length)+'%' : '—';
   const hero = (t, v, bg) => `<div class="hero" style="background:${bg}"><small>${t}</small><b>${v}</b></div>`;
+  const activeNotices = window.RBNotif ? RBNotif.pruneExpiredNotices(p.notices||[], todayStr()).kept : (p.notices||[]);
+  const pNotifs = window.RBNotif ? RBNotif.notificationsForStudent(p.notifications||[], p.student, { isCoaching: pCoaching, portalPreScoped: true }) : [];
+  const pNotifKey = (p.schoolId||'') + '_' + ((ui.currentUser && ui.currentUser.id) || p.student.id || 'preview');
+  const pUnread = window.RBNotif ? RBNotif.unreadCount(pNotifs, pNotifKey) : 0;
+  const pMarksView = () => {
+    if(!p.exams || !p.exams.length) return '<div class="card"><div class="hint">No exams yet</div></div>';
+    const selEx = p.exams.find(e=>e.id===ui.portalExam) || p.exams[p.exams.length-1];
+    let rcHtml = '';
+    if(window.RBPdfs && selEx && p.marks && p.marks[selEx.id]){
+      const fakeState = { marks: { [selEx.id]: { [p.student.id||'me']: p.marks[selEx.id] } }, examRemarks: { [selEx.id]: { [p.student.id||'me']: (p.examRemarks||{})[selEx.id]||'' } }, structure: { subjects: p.student.subjects||[] }, attendance: Object.fromEntries(h.map(x=>[x.date, x.status])), holidays: p.holidays||{} };
+      const stuObj = Object.assign({ id: p.student.id||'me', class: p.student.class||'', section: p.student.section||'', stream: p.student.stream||'' }, p.student);
+      const rcData = RBPdfs.buildReportCardData(stuObj, selEx, [stuObj], fakeState);
+      rcHtml = `<div style="margin-bottom:10px;"><label style="font-size:.82rem;font-weight:700;color:var(--ink-soft);">Select exam report card</label><select id="p-exam-pick">${p.exams.map(e=>`<option value="${esc(e.id)}" ${e.id===selEx.id?'selected':''}>${esc(e.name)}</option>`).join('')}</select></div>` + RBPdfs.renderReportCardHtml(rcData, stuObj, { name: p.school }, { isCoaching: false });
+    }
+    return rcHtml + marksCards(p.exams, id=>p.marks[id]);
+  };
   const views = {
-    home: () => `<div class="heroes">${hero('Attendance', pct, '#0EAE9E')}${hero('Fees pending', money(due), '#5B4FE9')}</div>` + (p.notices.slice().reverse().map(x=>noticeCard(x)).join('') || '<div class="card"><div class="hint">No notices yet</div></div>'),
-    marks: () => marksCards(p.exams, id=>p.marks[id]),
+    home: () => `<div class="heroes">${hero('Attendance', pct, '#0EAE9E')}${hero('Fees pending', money(due), '#5B4FE9')}</div>` + (activeNotices.slice().reverse().map(x=>noticeCard(x)).join('') || '<div class="card"><div class="hint">No notices yet</div></div>'),
+    marks: pMarksView,
     attendance: () => `<div class="card"><h2>${pct} present</h2><span class="pill present">${n('present')} present</span> <span class="pill absent">${n('absent')} absent</span> <span class="pill leave">${n('leave')} leave</span>${h.slice(0,30).map(x=>`<div class="row"><span>${x.date}</span><span class="pill ${x.status}">${x.status}</span></div>`).join('')}</div>`,
     fees: () => `<div class="card"><h2>Pending ${money(due)}</h2>${p.fees.map(f=>`<div class="row"><span>${esc(formatMonth(f.month))} · ${money(f.amount)}</span><span class="pill ${feeStatusPillClass(f.status)}">${feeStatusLabel(f.status)}</span></div>`).join('') || '<div class="hint">No fee records</div>'}</div>`
   };
+  const pTabs = [['home','📢 Notices'], ...(!pCoaching ? [['marks','📝 Exam Result']] : []), ['attendance','Attendance'], ['fees','Fees']];
   app.className = app.dataset.page!=='p'+ui.tab ? 'enter' : ''; app.dataset.page = 'p'+ui.tab;
-  app.innerHTML = `<header><div class="title-wrap"><div class="title">${esc(p.student.name)}</div><div class="subtitle">${esc(p.student.group)} · Roll ${esc(p.student.rollNo)} · ${esc(p.school)}</div></div><button class="btn secondary small" id="p-out">${ui.preview ? '← Back' : 'Log out'}</button></header>
-    <nav>${[['home','📢 Notices'],['marks','📝 Exam Result'],['attendance','Attendance'],['fees','Fees']].map(([k,l])=>navBtn(k,l)).join('')}</nav><main>${(views[ui.tab]||views.home)()}</main>`;
+  app.innerHTML = `<header><div class="title-wrap"><div class="title">${esc(p.student.name)}</div><div class="subtitle">${esc(p.student.group)}${pCoaching ? '' : ' · Roll '+esc(p.student.rollNo)} · ${esc(p.school)}</div></div><div class="right-controls">${window.RBNotif ? RBNotif.bellButtonHtml(pUnread) : ''}<button class="btn secondary small" id="p-out">${ui.preview ? '← Back' : 'Log out'}</button></div></header>
+    <nav>${pTabs.map(([k,l])=>navBtn(k,l)).join('')}</nav><main>${(views[ui.tab]||views.home)()}</main>
+    ${ui.toast ? `<div class="toast">${esc(ui.toast)}</div>` : ''}
+    ${ui.showNotifModal && window.RBNotif ? RBNotif.renderNotificationsModal({ list: pNotifs, userKey: pNotifKey, isCoaching: pCoaching, isAdmin: false, filter: ui.notifFilter||'all', esc }) : ''}`;
   app.querySelectorAll('[data-nav]').forEach(b=>b.onclick = ()=>{ ui.tab = b.dataset.nav; render(); });
   document.getElementById('p-out').onclick = () => { if(!ui.preview) return logout(); ui.preview = null; ui.tab = ui.back; render(); };
+  const pExPick = document.getElementById('p-exam-pick');
+  if(pExPick) pExPick.onchange = e=>{ ui.portalExam = e.target.value; render(); };
+  app.querySelectorAll('[data-dl-report-card]').forEach(b=>b.onclick = async ()=>{
+    if(!window.RBPdfs) return;
+    const selEx = (p.exams||[]).find(e=>e.id===b.dataset.dlReportCard);
+    if(!selEx) return;
+    const fakeState = { marks: { [selEx.id]: { [p.student.id||'me']: (p.marks||{})[selEx.id]||{} } }, examRemarks: { [selEx.id]: { [p.student.id||'me']: (p.examRemarks||{})[selEx.id]||'' } }, structure: { subjects: p.student.subjects||[] }, attendance: Object.fromEntries(h.map(x=>[x.date, x.status])), holidays: p.holidays||{} };
+    const stuObj = Object.assign({ id: p.student.id||'me', class: p.student.class||'', section: p.student.section||'', stream: p.student.stream||'' }, p.student);
+    await RBPdfs.downloadFancyReportCardPdf({ student: stuObj, exam: selEx, allStudents: [stuObj], state: fakeState, institute: { name: p.school }, loadPdfLib, isCoaching: false });
+  });
+  if(typeof bindNotifEvents === 'function') bindNotifEvents(pNotifs, pNotifKey);
 }
 
 const currentExam = () => state.exams.find(e=>e.id===ui.exam) || state.exams[state.exams.length-1];
@@ -2882,6 +3278,7 @@ function renderExams(){
   const opts = (arr, cur) => arr.map(([v,l])=>`<option value="${esc(v)}" ${v===cur?'selected':''}>${esc(l)}</option>`).join('');
   const panel = () => {
     const saved = (state.marks[ex.id]||{})[st.id]||{};
+    const savedRem = ((state.examRemarks||{})[ex.id]||{})[st.id] || '';
     const rows = subs.map(sub=>{
       const k = ex.id+'|'+st.id+'|'+sub, ab = ui.draft['a'+k] ?? (saved[sub]==='AB');
       return `<div class="row"><span>${esc(sub)}</span><span style="display:flex;gap:10px;align-items:center">${box('m'+k, `class="mk" data-sub="${esc(sub)}" type="number" min="0" max="${ex.max}" placeholder="/ ${ex.max}" ${ab?'disabled':''}`, saved[sub]==='AB' ? '' : saved[sub])}<label class="ab"><input type="checkbox" class="abx" data-k="a${esc(k)}" ${ab?'checked':''}> Absent</label></span></div>`;
@@ -2889,18 +3286,24 @@ function renderExams(){
     return `<div class="panel">${rows || '<div class="hint">No subjects yet. Add one below.</div>'}
       ${box('newsub','placeholder="New subject name" style="margin-top:10px"')}
       <div style="display:flex;gap:8px;margin-top:8px"><button class="btn secondary" style="flex:1" id="sub-one">Add for student</button><button class="btn secondary" style="flex:1" id="sub-all">Add for class</button></div>
+      <div class="field" style="margin-top:10px;margin-bottom:4px;"><label>Teacher remark (shown on Report Card)</label>${box('rem'+ex.id+'|'+st.id, 'placeholder="e.g. Excellent improvement in Maths"', savedRem)}</div>
       <button class="btn secondary full" id="ex-allab" style="margin-top:8px">Absent for whole exam</button>
       <button class="btn amber full" id="ex-save" style="margin-top:8px">Save marks</button>
-      <button class="btn full" id="ex-next" style="margin-top:8px">Save & next roll no.</button>
+      <button class="btn full" id="ex-next" style="margin-top:8px">Save &amp; next roll no.</button>
+      ${Object.keys(saved).length && window.RBPdfs ? `<button type="button" class="btn teal full" data-dl-report-card="${esc(ex.id)}" data-rc-sid="${esc(st.id)}" style="margin-top:8px">🎨 Download Colour Report Card PDF</button>` : ''}
       ${loginForm(st)}${povButton(st)}</div>`;
   };
   const students = list.map(x=>{
     const m = (state.marks[ex.id]||{})[x.id], c = score(m, ex.max);
-    return `<div class="ins" data-open="${x.id}"><span><b>Roll ${esc(x.rollNo||'—')}</b> · ${esc(x.name)}</span><span class="pill ${!m?'leave':c?'present':'absent'}">${!m ? 'Enter' : c ? c.pc+'%' : 'Absent'}</span></div>${x===st ? panel() : ''}`;
+    const g = (c && window.RBPdfs) ? RBPdfs.gradeForPct(c.pc) : null;
+    const pillLbl = !m ? 'Enter' : (c ? `${c.pc}%${g ? ' · '+g.grade : ''}` : 'Absent');
+    const pillCls = !m ? 'leave' : (c && c.pc >= 35 ? 'present' : 'absent');
+    return `<div class="ins" data-open="${x.id}"><span><b>Roll ${esc(x.rollNo||'—')}</b> · ${esc(x.name)}</span><span class="pill ${pillCls}">${pillLbl}</span></div>${x===st ? panel() : ''}`;
   }).join('');
   return `<div class="card"><h2>Enter marks</h2>
     <label>1. Exam</label><select id="ex-pick">${opts(state.exams.map(e=>[e.id, e.name]), ex.id)}</select>
     <label>2. Class</label><select id="ex-group">${opts(groups.map(g=>[g,g]), grp)}</select>
+    <button type="button" class="btn teal full" id="ex-notify-class" style="margin-bottom:10px;">🔔 Announce Results &amp; Notify Class</button>
     <label>3. Tap a student</label>${students || '<div class="hint">No students yet</div>'}</div>
     ${add}${isAdmin() ? '<button class="btn danger full" id="ex-del">Delete selected exam</button>' : ''}`;
 }
@@ -2923,8 +3326,24 @@ function examStats(){
 const prevStats = renderStats;
 renderStats = () => `<div class="types" style="grid-template-columns:1fr 1fr">${[['a','Attendance & fees'],['m','Exam marks']].map(([k,l])=>`<button type="button" data-sv="${k}" class="${(ui.statsView||'a')===k?'on':''}">${l}</button>`).join('')}</div>` + (ui.statsView==='m' ? examStats() : prevStats());
 function renderNotices(){
-  return `<div class="card"><h2>Post a notice</h2>${box('nTitle','placeholder="Title, e.g. Exam dates"')}${box('nDate','type="date"')}<textarea data-d="nBody" rows="3" placeholder="Details">${val('nBody')}</textarea><label class="btn secondary full" style="display:block;text-align:center;margin-bottom:8px">📎 ${ui.nFile ? esc(ui.nFile.name) : 'Attach PDF (up to 700 KB)'}<input type="file" accept="application/pdf" id="n-file" hidden></label><button class="btn full" id="n-add">Post</button></div>
-    ${state.notices.slice().reverse().map(n=>noticeCard(n, isAdmin() || n.by===ui.currentUser.username ? `<button class="btn danger small" data-ndel="${n.id}">Delete</button>` : '')).join('')}`;
+  const extras = window.RBNotif ? RBNotif.renderNoticeFormExtrasHtml({ draft: ui.draft, classList: CLASS_LIST, todayStr: todayStr(), esc }) : '';
+  const active = window.RBNotif ? RBNotif.pruneExpiredNotices(state.notices||[], todayStr()).kept : (state.notices||[]);
+  return `<div class="card"><h2>Post a notice</h2>${box('nTitle','placeholder="Title, e.g. Exam dates"')}${box('nDate','type="date"')}<textarea data-d="nBody" rows="3" placeholder="Details">${val('nBody')}</textarea>${extras}<label class="btn secondary full" style="display:block;text-align:center;margin-bottom:8px">📎 ${ui.nFile ? esc(ui.nFile.name) : 'Attach PDF (up to 700 KB)'}<input type="file" accept="application/pdf" id="n-file" hidden></label><button class="btn full" id="n-add">Post notice</button></div>
+    ${active.slice().reverse().map(n=>noticeCard(n, isAdmin() || n.by===ui.currentUser.username ? `<button class="btn danger small" data-ndel="${n.id}">Delete</button>` : '')).join('') || '<div class="card"><div class="hint">No active notices</div></div>'}`;
+}
+function bindNotifEvents(list, userKey){
+  const app = document.getElementById('app');
+  if(!app || !window.RBNotif) return;
+  app.querySelectorAll('[data-open-notif]').forEach(b=>b.onclick = ()=>{ ui.showNotifModal = true; ui.notifFilter = ui.notifFilter || 'all'; render(); });
+  app.querySelectorAll('[data-close-notif]').forEach(b=>b.onclick = ()=>{ ui.showNotifModal = false; render(); });
+  app.querySelectorAll('[data-notif-filter]').forEach(b=>b.onclick = ()=>{ ui.notifFilter = b.dataset.notifFilter; render(); });
+  const markBtn = document.getElementById('notif-mark-read');
+  if(markBtn) markBtn.onclick = ()=>{ RBNotif.markAllRead(userKey, (list||[]).map(x=>x.id)); render(); };
+  const browserBtn = document.getElementById('notif-enable-browser');
+  if(browserBtn && typeof Notification !== 'undefined') browserBtn.onclick = async ()=>{
+    try{ await Notification.requestPermission(); }catch(e){}
+    render();
+  };
 }
 function renderLogins(){
   const byRoll = [...state.students].sort((a,b)=>(+a.rollNo||0)-(+b.rollNo||0));
@@ -2932,7 +3351,7 @@ function renderLogins(){
   return groups.map(g=>`<div class="card"><h2>${esc(g)}</h2>${byRoll.filter(x=>groupLabel(x)===g).map(x=>`<div class="ins" data-login="${x.id}"><span><b>Roll ${esc(x.rollNo||'—')}</b> · ${esc(x.name)}</span><span class="pill ${x.loginId?'present':'leave'}">${x.loginId ? 'ID: '+esc(x.loginName) : 'Create'}</span></div>${ui.loginFor===x.id ? `<div class="panel">${loginForm(x)}${x.loginId ? `<button class="btn danger full" data-unlogin="${x.id}" style="margin-top:8px">Remove login</button>` : ''}${idCard(x)}${povButton(x)}</div>` : ''}`).join('')}</div>`).join('') || '<div class="card"><div class="hint">Add students first.</div></div>';
 }
 const prevTab = renderTab;
-renderTab = () => ui.tab==='exams' ? renderExams() : ui.tab==='notices' ? renderNotices() : ui.tab==='logins' && isAdmin() ? renderLogins() : prevTab();
+renderTab = () => ui.tab==='exams' ? (!isCoaching() ? renderExams() : prevTab()) : ui.tab==='notices' ? renderNotices() : ui.tab==='logins' && isAdmin() ? renderLogins() : prevTab();
 
 function decorate(){
   const app = document.getElementById('app');
@@ -2955,10 +3374,27 @@ function decorate(){
   if(bio && who){
     const modal = bio.closest('.modal');
     modal.querySelector('h3').insertAdjacentHTML('beforebegin', who.loginId ? `<div class="card">Student login: <b>${esc(who.loginName)}</b></div>` : isAdmin() ? `<div class="card"><h3>Student login</h3>${box('slUser'+who.id,'placeholder="Username"')}${box('slPass'+who.id,'type="password" placeholder="Password, 6 or more"')}<button class="btn full" id="sl-make">Create login</button></div>` : '');
-    modal.querySelector('.modal-actions').insertAdjacentHTML('beforebegin', marksCards(state.exams, id=>(state.marks[id]||{})[who.id]));
+    let rcBlock = '';
+    if(window.RBPdfs && state.exams && state.exams.length){
+      const gradedExams = state.exams.filter(e => (state.marks[e.id]||{})[who.id] && Object.keys((state.marks[e.id]||{})[who.id]).length);
+      if(gradedExams.length){
+        const selEx = gradedExams.find(e=>e.id===ui.profileExam) || gradedExams[gradedExams.length-1];
+        const rcData = RBPdfs.buildReportCardData(who, selEx, state.students, state);
+        rcBlock = `<div class="card" style="padding:10px;background:#f8f7ff;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;"><strong>🎨 Colour Report Card</strong><select id="prof-exam-pick" style="width:auto;padding:5px 8px;font-size:.82rem;">${gradedExams.map(e=>`<option value="${esc(e.id)}" ${e.id===selEx.id?'selected':''}>${esc(e.name)}</option>`).join('')}</select></div>${RBPdfs.renderReportCardHtml(rcData, who, state.institute||{}, { isCoaching: false })}</div>`;
+      }
+    }
+    modal.querySelector('.modal-actions').insertAdjacentHTML('beforebegin', rcBlock + marksCards(state.exams, id=>(state.marks[id]||{})[who.id]));
     modal.querySelector('.modal-actions').insertAdjacentHTML('beforebegin', povButton(who));
     on('sl-make','onclick', ()=>makeLogin(who, ui.draft['slUser'+who.id], ui.draft['slPass'+who.id]));
+    on('prof-exam-pick','onchange', e=>{ ui.profileExam = e.target.value; render(); });
   }
+  app.querySelectorAll('[data-dl-report-card]').forEach(b=>b.onclick = async ()=>{
+    if(!window.RBPdfs) return;
+    const targetStu = state.students.find(x=>x.id===(b.dataset.rcSid || ui.viewingStudentId));
+    const targetEx = state.exams.find(e=>e.id===b.dataset.dlReportCard);
+    if(!targetStu || !targetEx) return;
+    await RBPdfs.downloadFancyReportCardPdf({ student: targetStu, exam: targetEx, allStudents: state.students, state, institute: state.institute||{}, loadPdfLib, isCoaching: false });
+  });
   app.querySelectorAll('[data-d]').forEach(i=>i.oninput = ()=>{ ui.draft[i.dataset.d] = i.value; });
   const ex = currentExam();
   on('ex-pick','onchange', e=>{ ui.exam = e.target.value; render(); });
@@ -2978,8 +3414,9 @@ function decorate(){
     const x = state.students.find(y=>y.id===b.dataset.unlogin);
     try{
       await db.collection('portals').doc(x.loginId).delete().catch(console.error);
+      if(window.RBSync && SCHOOL_DOC) RBSync.removePortalHash(SCHOOL_DOC.id, x.loginId);
       await db.collection('members').doc(x.loginId).delete();
-      delete x.loginId; delete x.loginName; await saveState(true); render();
+      delete x.loginId; delete x.loginName; await saveState(true, { immediate: true }); render();
     }catch(e){ showToast(authMessage(e)); }
   });
   const inputs = [...app.querySelectorAll('.mk')], abx = [...app.querySelectorAll('.abx')];
@@ -3002,27 +3439,114 @@ function decorate(){
     if(inputs.some(i=>!i.disabled && i.value!=='' && (+i.value<0 || +i.value>ex.max))) return showToast('Marks must be between 0 and '+ex.max);
     const m = (state.marks[ex.id] ||= {})[st.id] ||= {};
     inputs.forEach((i,n)=>{ const sub = i.dataset.sub; if(abx[n].checked) m[sub] = 'AB'; else if(i.value==='') delete m[sub]; else m[sub] = +i.value; });
+    const remKey = 'rem'+ex.id+'|'+st.id;
+    const remVal = (ui.draft[remKey] ?? (((state.examRemarks||{})[ex.id]||{})[st.id]||'')).trim();
+    state.examRemarks ||= {};
+    state.examRemarks[ex.id] ||= {};
+    if(remVal) state.examRemarks[ex.id][st.id] = remVal; else delete state.examRemarks[ex.id][st.id];
     if(!Object.keys(m).length) delete state.marks[ex.id][st.id];
+    else if(window.RBNotif){
+      const sc = score(m, ex.max);
+      const summary = sc ? `${sc.got}/${sc.full} (${sc.pc}%)` : 'Marked Absent';
+      pushNotifSafe([RBNotif.makeNotification({
+        type: 'result',
+        audience: 'both',
+        title: `Result announced: ${ex.name}`,
+        body: `${st.name} (${groupLabel(st)}) — ${summary}.${remVal ? ' Remark: ' + remVal : ''}`,
+        studentId: st.id,
+        cls: st.class,
+        stream: st.stream || '',
+        section: st.section,
+        refId: ex.id,
+        by: ui.currentUser ? ui.currentUser.username : '',
+        dedupeKey: `res|${ex.id}|${st.id}`
+      })]);
+    }
     const after = list[list.indexOf(st)+1];
     if(next) ui.open = after ? after.id : null;
     ui.draft = {};
     await saveState(false);
+    render();
   };
   on('ex-save','onclick', ()=>saveMarks(false));
   on('ex-next','onclick', ()=>saveMarks(true));
+  on('ex-notify-class','onclick', async ()=>{
+    const { list, grp } = examContext();
+    const graded = list.filter(x => (state.marks[ex.id]||{})[x.id] && Object.keys((state.marks[ex.id]||{})[x.id]).length);
+    if(!graded.length) return showToast('Enter marks for at least one student first');
+    if(window.RBNotif){
+      const items = graded.map(x=>{
+        const sc = score((state.marks[ex.id]||{})[x.id], ex.max);
+        return RBNotif.makeNotification({
+          type: 'result',
+          audience: 'both',
+          title: `Result announced: ${ex.name}`,
+          body: `${x.name} (${grp}) — ${sc ? sc.got+'/'+sc.full+' ('+sc.pc+'%)' : 'Marked Absent'}.`,
+          studentId: x.id,
+          cls: x.class,
+          stream: x.stream || '',
+          section: x.section,
+          refId: ex.id,
+          by: ui.currentUser ? ui.currentUser.username : '',
+          dedupeKey: `res|${ex.id}|${x.id}`
+        });
+      });
+      pushNotifSafe(items);
+    }
+    await saveState(false, { immediate: true });
+    showToast(`Notified ${graded.length} student${graded.length===1?'':'s'} & class teachers`);
+  });
   on('ex-add','onclick', async ()=>{
     const name = (ui.draft.exName||'').trim(), max = +(ui.draft.exMax||100);
     if(!name || !(max>0)) return showToast('Enter an exam name and full marks');
     const e = { id:uid(), name, max, date:ui.draft.exDate||'' };
     state.exams.push(e); ui.exam = e.id; ui.draft = {};
-    await saveState(false);
+    await saveState(false, { immediate: true });
   });
-  on('ex-del','onclick', async ()=>{ if(!confirm('Delete this exam and its marks?')) return; state.exams = state.exams.filter(e=>e!==ex); delete state.marks[ex.id]; ui.exam = ''; await saveState(false); });
+  on('ex-del','onclick', async ()=>{ if(!confirm('Delete this exam and its marks?')) return; state.exams = state.exams.filter(e=>e!==ex); delete state.marks[ex.id]; if(state.examRemarks) delete state.examRemarks[ex.id]; ui.exam = ''; await saveState(false, { immediate: true }); });
+  // Notice audience & expiry interactive controls
+  const syncNoticeExtrasUi = ()=>{
+    const scopeEl = app.querySelector('[data-n-scope]:checked');
+    const scope = scopeEl ? scopeEl.value : 'all';
+    const singleWrap = document.getElementById('n-single-wrap');
+    const multiWrap = document.getElementById('n-multi-wrap');
+    if(singleWrap) singleWrap.style.display = scope==='single' ? '' : 'none';
+    if(multiWrap) multiWrap.style.display = scope==='classes' ? '' : 'none';
+  };
+  app.querySelectorAll('[data-n-scope]').forEach(el=>el.onchange = ()=>{ ui.draft.nScope = el.value; syncNoticeExtrasUi(); });
+  on('n-expiry-preset','onchange', e=>{
+    const dIn = document.getElementById('n-expiry-date');
+    if(dIn && window.RBNotif){
+      dIn.value = RBNotif.clampNoticeExpiry(todayStr(), '', Number(e.target.value)||90);
+      ui.draft.nExpiryDays = e.target.value;
+      ui.draft.nExpiryDate = dIn.value;
+    }
+  });
+  on('n-expiry-date','change', e=>{
+    if(window.RBNotif && e.target.value){
+      e.target.value = RBNotif.clampNoticeExpiry(todayStr(), e.target.value, 90);
+      ui.draft.nExpiryDate = e.target.value;
+    }
+  });
+  syncNoticeExtrasUi();
   on('n-add','onclick', async ()=>{
     const title = (ui.draft.nTitle||'').trim();
     if(!title) return showToast('Give the notice a title');
     const head = isAdmin() && (state.institute||{}).principal;
-    const note = { id:uid(), title, body:ui.draft.nBody||'', date:ui.draft.nDate||'', by:ui.currentUser.username, sign:head || ui.currentUser.username, role:head ? 'Principal' : isAdmin() ? 'Admin' : 'Teacher' };
+    const extras = window.RBNotif ? RBNotif.readNoticeFormExtras(app, todayStr()) : { scope:'all', targetClasses:[], expiresAt:'' };
+    if(extras.scope !== 'all' && !extras.targetClasses.length) return showToast('Select at least one class for this notice');
+    const note = {
+      id: uid(),
+      title,
+      body: ui.draft.nBody||'',
+      date: ui.draft.nDate||todayStr(),
+      by: ui.currentUser.username,
+      sign: head || ui.currentUser.username,
+      role: head ? 'Principal' : isAdmin() ? 'Admin' : 'Teacher',
+      scope: extras.scope,
+      targetClasses: extras.scope === 'all' ? [] : extras.targetClasses,
+      expiresAt: extras.expiresAt
+    };
     if(ui.nFile){
       try{
         const data = await new Promise((ok,no)=>{ const r = new FileReader(); r.onload = ()=>ok(r.result); r.onerror = no; r.readAsDataURL(ui.nFile); });
@@ -3031,9 +3555,25 @@ function decorate(){
       }catch(e){ return showToast('Could not upload the PDF. '+authMessage(e)); }
     }
     state.notices.push(note);
-    ui.nFile = null; ui.draft = {}; await saveState(false);
+    if(window.RBNotif){
+      const audLbl = RBNotif.noticeAudienceLabel(note);
+      pushNotifSafe([RBNotif.makeNotification({
+        type: 'notice',
+        audience: 'both',
+        scope: note.scope,
+        targetClasses: note.targetClasses,
+        title: `New notice (${audLbl}): ${note.title}`,
+        body: (note.body || 'Tap Notices to view details.').slice(0, 140),
+        refId: note.id,
+        by: note.by,
+        dedupeKey: `notice|${note.id}`
+      })]);
+    }
+    ui.nFile = null; ui.draft = {};
+    await saveState(false, { immediate: true });
+    render();
   });
-  app.querySelectorAll('[data-ndel]').forEach(b=>b.onclick = async ()=>{ const old = state.notices.find(n=>n.id===b.dataset.ndel); if(old && old.fileId) db.collection('files').doc(old.fileId).delete().catch(console.error); state.notices = state.notices.filter(n=>n.id!==b.dataset.ndel); await saveState(false); });
+  app.querySelectorAll('[data-ndel]').forEach(b=>b.onclick = async ()=>{ const old = state.notices.find(n=>n.id===b.dataset.ndel); if(old && old.fileId) db.collection('files').doc(old.fileId).delete().catch(console.error); state.notices = state.notices.filter(n=>n.id!==b.dataset.ndel); await saveState(false, { immediate: true }); render(); });
 }
 const staffRender = render;
 render = () => {
@@ -3253,9 +3793,9 @@ function outbox(){
 function renderMsgs(){
   const item = r => {
     const num = phone(r.s), t = encodeURIComponent(r.text);
-    return `<div class="card"><b>${esc(r.s.name)}</b> <span class="pill ${r.warn?'absent':'present'}">${r.warn?'Long absence':'Today'}</span><p class="hint" style="margin:8px 0">${esc(r.text)}</p>${!num ? '<div class="hint">No phone number in this student’s record</div>' : r.left ? `<div class="hint">⏳ Ready in ${r.left} min</div>` : `<div style="display:flex;gap:8px"><a class="btn teal" style="flex:1" target="_blank" rel="noopener" href="https://wa.me/${num}?text=${t}" data-sent="${esc(r.key)}">WhatsApp</a><a class="btn secondary" style="flex:1" href="sms:+${num}?body=${t}" data-sent="${esc(r.key)}">SMS</a></div>`}</div>`;
+    return `<div class="card"><b>${esc(r.s.name)}</b> <span class="pill ${r.warn?'absent':'present'}">${r.warn?'Long absence':'Today'}</span><p class="hint" style="margin:8px 0">${esc(r.text)}</p>${!num ? '<div class="hint">No phone number in this student’s record</div>' : r.left ? `<div class="hint">⏳ Ready in ${r.left} min</div>` : `<div style="display:flex;gap:8px">${isCoaching() ? `<a class="btn teal" style="flex:1" target="_blank" rel="noopener" href="https://wa.me/${num}?text=${t}" data-sent="${esc(r.key)}">WhatsApp</a>` : ''}<a class="btn secondary" style="flex:1" href="sms:+${num}?body=${t}" data-sent="${esc(r.key)}">SMS</a></div>`}</div>`;
   };
-  return `<div class="card"><h2>Messages to parents</h2><div class="hint">A message unlocks 30 minutes after marking. Tap to send it from this phone.</div>${isAdmin() ? `<label>Warn after this many absent days in a row</label><input type="number" min="2" id="warn-days" value="${state.warnDays||3}">` : ''}</div>${outbox().map(item).join('') || '<div class="card"><div class="hint">Nothing to send</div></div>'}`;
+  return `<div class="card"><h2>Messages to parents</h2><div class="hint">Students &amp; teachers automatically get <strong>in-app notifications 🔔</strong>. You can also send SMS below (unlocks 30 min after marking).</div>${isAdmin() ? `<label>Warn after this many absent days in a row</label><input type="number" min="2" id="warn-days" value="${state.warnDays||3}">` : ''}</div>${outbox().map(item).join('') || '<div class="card"><div class="hint">Nothing to send</div></div>'}`;
 }
 const v4Tab = renderTab;
 renderTab = () => ui.tab==='holidays' ? renderHolidays() : ui.tab==='homework' ? renderHomework() : ui.tab==='msgs' ? renderMsgs() : v4Tab();
@@ -3356,14 +3896,15 @@ renderMsgs = () => {
   const a = autoCfg(), rows = outbox().filter(r => !r.left);
   const sw = (k, icon, title, text, bg) => `<div class="sw" style="background:linear-gradient(135deg,${bg})"><span class="swi">${icon}</span><span><b>${title}</b><small>${text}</small></span><button class="tog ${a[k]?'on':''}" data-auto="${k}" aria-label="${title}"></button></div>`;
   const item = r => { const num = phone(r.s), t = encodeURIComponent(r.text);
-    return `<div class="card"><b>${esc(r.s.name)}</b><p class="hint" style="margin:8px 0">${esc(r.text)}</p>${num ? `<a class="btn teal" target="_blank" rel="noopener" href="https://wa.me/${num}?text=${t}" data-sent="${esc(r.key)}">WhatsApp</a><a class="btn secondary" style="margin-top:8px" href="sms:+${num}?body=${t}" data-sent="${esc(r.key)}">SMS</a>` : '<div class="hint">No phone number</div>'}</div>`; };
-  return `<div class="card"><h2>Automatic messages</h2>
+    return `<div class="card"><b>${esc(r.s.name)}</b><p class="hint" style="margin:8px 0">${esc(r.text)}</p>${num ? `<a class="btn teal full" href="sms:+${num}?body=${t}" data-sent="${esc(r.key)}">Send SMS</a>` : '<div class="hint">No phone number</div>'}</div>`; };
+  return `<div class="card"><h2>SMS &amp; Notifications</h2>
+    <div class="hint" style="margin-bottom:8px;">Students &amp; teachers get instant <strong>in-app notifications 🔔</strong> (fees, attendance, results &amp; notices). Use SMS below if you want parent SMS alerts (WhatsApp sending is exclusive to Tuition / Coaching mode).</div>
     ${sw('daily','✅','Daily attendance','30 minutes after marking','#5B4FE9,#8b5cf6')}
     ${sw('absent','🚨','Long absence',`Absent more than ${a.absentDays} days in a row`,'#FF5D73,#FF9A6B')}
     ${sw('fees','💰','Fees overdue',`After day ${a.dueDay} of the month, every 3 days until paid`,'#0EAE9E,#1FBF75')}
     ${isAdmin() ? `<label>Fee due date (day of each month)</label><input type="number" min="1" max="28" id="due-day" value="${a.dueDay}">` : ''}
-    <div class="warnbox">⚠️ Automatic sending is not connected yet. It needs a server and a phone to send from.</div></div>
-    ${rows.length ? `<button class="btn secondary full" id="by-hand">${ui.byHand ? 'Hide' : 'Send by hand for now'} (${rows.length})</button>${ui.byHand ? rows.map(item).join('') : ''}` : ''}`;
+    <div class="warnbox">⚠️ Automatic SMS sending is not connected yet. Connect textbee above or send SMS manually below.</div></div>
+    ${rows.length ? `<button class="btn secondary full" id="by-hand">${ui.byHand ? 'Hide' : 'Send SMS by hand'} (${rows.length})</button>${ui.byHand ? rows.map(item).join('') : ''}` : ''}`;
 };
 function attendCards(main){
   const pool = scopedPool(), groups = [...new Set(sortStudents(pool).map(groupLabel))], today = todayStr();
@@ -3474,25 +4015,35 @@ const store = (k, v) => { try{ v ? localStorage.setItem(k, v) : localStorage.rem
 let sending = false, pauseUntil = 0;
 async function autoSend(){
   const key = stored(TB, '');
-  if(!key || sending || Date.now()<pauseUntil || !ui.currentUser || !isAdmin() || !navigator.onLine) return;
+  if(!key || sending || Date.now()<pauseUntil || !ui.currentUser || !isAdmin() || isCoaching() || !navigator.onLine) return;
   sending = true;
   let count = 0;
+  let dirty = false;
   try{
+    const done = JSON.parse(stored(SENT, '[]'));
     for(const r of outbox().filter(r=>!r.left)){
-      const num = phone(r.s), done = JSON.parse(stored(SENT, '[]'));
+      const num = phone(r.s);
       if(!/^\d{11,15}$/.test(num) || done.includes(r.key)) continue;
-      state.sent[r.key] = true;
-      if(!await saveState(true)) break;
       let res;
       try{ res = await fetch('https://api.textbee.dev/api/v1/gateway/send-sms', { method:'POST', headers:{ 'Content-Type':'application/json', 'x-api-key':key }, body:JSON.stringify({ recipients:['+'+num], message:r.text }) }); }
       catch(e){ res = { ok:false, status:'network' }; }
-      if(!res.ok){ delete state.sent[r.key]; await saveState(true); throw new Error(res.status); }
-      store(SENT, JSON.stringify([...done, r.key].slice(-3000)));
+      if(!res.ok) throw new Error(res.status);
+      state.sent[r.key] = true;
+      done.push(r.key);
+      dirty = true;
       count++;
       await new Promise(ok=>setTimeout(ok, 1500));
     }
+    if(dirty){
+      store(SENT, JSON.stringify(done.slice(-3000)));
+      await saveState(true);
+    }
     if(count) showToast(`${count} SMS passed to textbee`);
-  }catch(e){ pauseUntil = Date.now()+30*60000; showToast(`Could not send SMS (${e.message}). Trying again in 30 minutes.`); }
+  }catch(e){
+    if(dirty) await saveState(true);
+    pauseUntil = Date.now()+30*60000;
+    showToast(`Could not send SMS (${e.message}). Trying again in 30 minutes.`);
+  }
   sending = false;
 }
 const msgView = renderMsgs;
@@ -3749,12 +4300,11 @@ async function triggerFeeReceipt(student, amount, months, status, forceOpenModal
   };
   state.feeReceipts.unshift(receipt);
   if(state.feeReceipts.length > 200) state.feeReceipts = state.feeReceipts.slice(0, 200);
-  await saveState(true);
 
   const hasHook = !!safeHttpUrl(stored(WA_HOOK_URL, ''));
   if(hasHook){
     const r = await sendFeeWebhookDual(receipt);
-    await saveState(true);
+    await saveState(true, { immediate: true });
     if(r.ok){
       showToast(`Fee saved & sent to personal + ${batchLabel(bg.key)} group webhook ✓`);
       if(forceOpenModal){
@@ -3765,6 +4315,8 @@ async function triggerFeeReceipt(student, amount, months, status, forceOpenModal
     } else {
       showToast('Webhook incomplete (' + (r.error||'failed') + ') — send via WhatsApp');
     }
+  } else {
+    await saveState(true);
   }
   const copied = await copyTextQuiet(text);
   ui.waModal = { receiptId: receipt.id, copied };
@@ -3888,26 +4440,25 @@ function estimatedFeeStats(pool, month){
 
 // ---------- Clean Coaching Dashboard ----------
 function renderCoachingDashboard(){
-  const pool = state.students.filter(s => ['11','12'].includes(s.class) || isCoaching());
+  const selClasses = selectedCoachingClasses();
+  const selSet = new Set(selClasses);
+  const basePool = typeof scopedPool === 'function' ? scopedPool() : state.students;
+  const pool = basePool.filter(s => selSet.has(String(s.class)) || !ALL_COACHING_CLASSES.includes(String(s.class)));
   const today = todayStr();
   const dashMonth = ui.dashFeeMonth || monthStr();
   const feAll = estimatedFeeStats(pool, dashMonth);
-  const fe11 = estimatedFeeStats(state.students.filter(s=>s.class==='11'), dashMonth);
-  const fe12 = estimatedFeeStats(state.students.filter(s=>s.class==='12'), dashMonth);
-  const r11 = coachingRateForClass('11');
-  const r12 = coachingRateForClass('12');
   const batches = allCoachingBatches();
   const attPdfCls = ui.dashAttPdfClass || '';
   const attPdfBatch = ui.dashAttPdfBatch || '';
   const attPdfDate = ui.dashAttPdfDate || today;
-  const feePdfCls = ui.dashFeePdfClass || '';
-  const feePdfBatch = ui.dashFeePdfBatch || '';
-  const feePdfMonth = ui.dashFeePdfMonth || dashMonth;
+  const selSubjects = Array.isArray(state.coachingSubjects) ? state.coachingSubjects : [];
+  const clsRangeLabel = selClasses.length > 2 ? `Class ${selClasses[0]}–${selClasses[selClasses.length-1]}` : `Class ${selClasses.join(' & ')}`;
+  const grads = ['linear-gradient(90deg,#0EAE9E,#1FBF75)', 'linear-gradient(90deg,#5B4FE9,#8b5cf6)', 'linear-gradient(90deg,#FFB238,#FF9A6B)', 'linear-gradient(90deg,#25D366,#0EAE9E)'];
 
   const pctBarColor = p => p===null ? '#C4C2DA' : p>=80 ? '#1FBF75' : p>=60 ? '#FFB238' : '#FF5D73';
 
   const renderClassAttBlock = cls => {
-    const clsStudents = state.students.filter(s => s.class === cls);
+    const clsStudents = pool.filter(s => String(s.class) === String(cls));
     const activeBatches = [...new Set([...batches, ...clsStudents.map(s=>batchKey(s.section)).filter(Boolean)])];
     const rows = activeBatches.map(b => {
       const bStudents = clsStudents.filter(s => batchKey(s.section) === b);
@@ -3933,7 +4484,7 @@ function renderCoachingDashboard(){
     }).join('');
     return `
       <div class="cls-att-box">
-        <div class="cls-att-title">Class ${cls} <span class="batch-meta">(${clsStudents.length} total)</span></div>
+        <div class="cls-att-title">Class ${esc(cls)} <span class="batch-meta">(${clsStudents.length} total)</span></div>
         ${rows || '<div class="hint">No batches yet.</div>'}
       </div>
     `;
@@ -3942,7 +4493,7 @@ function renderCoachingDashboard(){
   const renderClassFeeBlock = (cls, fe, rate, grad) => `
     <div class="pdf-section" style="margin-bottom:10px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        <h3 style="margin:0;">Class ${cls} Fees ${rate > 0 ? `<span class="batch-meta">(${money(rate)} / student)</span>` : ''}</h3>
+        <h3 style="margin:0;">Class ${esc(cls)} Fees ${rate > 0 ? `<span class="batch-meta">(${money(rate)} / student)</span>` : ''}</h3>
         <strong style="font-size:1.05rem;color:${fe.pct>=80?'var(--green)':(fe.pct>=50?'#C9820C':'var(--coral)')};">${fe.pct}%</strong>
       </div>
       <div class="sstat" style="margin-bottom:8px;">
@@ -3957,13 +4508,13 @@ function renderCoachingDashboard(){
   `;
 
   const batchSelectOpts = cur => `<option value="">All Batches</option>` + batches.map(b=>`<option value="${esc(b)}" ${cur===b?'selected':''}>${esc(batchLabel(b))}</option>`).join('');
-  const clsSelectOpts = cur => `<option value="">All (11 &amp; 12)</option><option value="11" ${cur==='11'?'selected':''}>Class 11</option><option value="12" ${cur==='12'?'selected':''}>Class 12</option>`;
+  const clsSelectOpts = cur => `<option value="">All (${esc(selClasses.join(', '))})</option>` + selClasses.map(c=>`<option value="${esc(c)}" ${cur===c?'selected':''}>Class ${esc(c)}</option>`).join('');
 
   return `
     <div class="stat-hero">
       <div>
         <div class="num">${pool.length}</div>
-        <div class="lbl">Total students (Class 11 &amp; 12)</div>
+        <div class="lbl">Total students (${esc(clsRangeLabel)})</div>
       </div>
       <div style="text-align:right;">
         <div class="num" style="font-size:2rem;">${feAll.pct}%</div>
@@ -3971,59 +4522,48 @@ function renderCoachingDashboard(){
       </div>
     </div>
 
+    ${selSubjects.length ? `<div class="card" style="padding:12px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="sub-chip-row" style="margin:0;">${selSubjects.map(sub=>`<span class="subject-tag">${esc(sub)}</span>`).join('')}</div>
+        ${isAdmin() ? `<button type="button" class="btn secondary small" data-nav="msgs">Edit classes &amp; subjects</button>` : ''}
+      </div>
+    </div>` : (isAdmin() ? `<div class="card" style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><span class="hint">Showing <strong>${esc(clsRangeLabel)}</strong>. Select subjects &amp; classes (1–12) in Setup.</span><button type="button" class="btn secondary small" data-nav="msgs">Setup classes &amp; subjects</button></div>` : '')}
+
     <div class="card">
-      <h2>📊 Attendance % by Batch (Class 11 &amp; 12)</h2>
+      <h2>📊 Attendance % by Batch (${esc(clsRangeLabel)})</h2>
       <p class="hint" style="margin-bottom:10px;">Overall attendance percentage per batch (plus today's % when marked).</p>
-      ${renderClassAttBlock('11')}
-      ${renderClassAttBlock('12')}
+      ${selClasses.map(renderClassAttBlock).join('')}
     </div>
 
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-        <h2 style="margin-bottom:0;">💰 Fees Collection % (11 &amp; 12 Separate)</h2>
+        <h2 style="margin-bottom:0;">💰 Fees Collection % (Separate by Class)</h2>
         <input type="month" id="dash-fee-month" value="${esc(dashMonth)}" style="width:auto;padding:7px 10px;font-size:.82rem;">
       </div>
-      ${renderClassFeeBlock('11', fe11, r11, 'linear-gradient(90deg,#0EAE9E,#1FBF75)')}
-      ${renderClassFeeBlock('12', fe12, r12, 'linear-gradient(90deg,#5B4FE9,#8b5cf6)')}
+      ${selClasses.map((c, i) => renderClassFeeBlock(c, estimatedFeeStats(pool.filter(s=>String(s.class)===String(c)), dashMonth), coachingRateForClass(c), grads[i % grads.length])).join('')}
       <div class="grid cols-2" style="margin-top:10px;">
-        <div class="field" style="margin-bottom:0;"><label>Class 11 fee ₹ / student</label><input type="number" id="dash-fee-11" min="0" value="${esc(r11||'')}" placeholder="e.g. 1500"></div>
-        <div class="field" style="margin-bottom:0;"><label>Class 12 fee ₹ / student</label><input type="number" id="dash-fee-12" min="0" value="${esc(r12||'')}" placeholder="e.g. 2000"></div>
+        ${selClasses.map(c=>`<div class="field" style="margin-bottom:0;"><label>Class ${esc(c)} fee ₹ / student</label><input type="number" data-dash-class-fee="${esc(c)}" id="dash-fee-${esc(c)}" min="0" value="${esc(coachingRateForClass(c)||'')}" placeholder="e.g. ${Number(c)>=11?1500:1000}"></div>`).join('')}
       </div>
-      <button type="button" class="btn secondary full" id="dash-save-class-fees" style="margin-top:8px;">Update Class 11 &amp; 12 Fees</button>
-      <div class="hint" style="margin-top:6px;">Each student uses their own monthly fee if set, otherwise uses their Class 11 or Class 12 rate above.</div>
+      <button type="button" class="btn secondary full" id="dash-save-class-fees" style="margin-top:8px;">Update Class Fees</button>
+      <div class="hint" style="margin-top:6px;">Each student uses their own monthly fee if set, otherwise uses their class rate above.</div>
     </div>
 
     <div class="card">
-      <h2>📄 Download PDF Records</h2>
-
-      <div class="pdf-section">
-        <h3>📋 Attendance Record PDF</h3>
-        <div class="grid cols-3" style="margin-bottom:10px;">
-          <div class="field" style="margin-bottom:0;"><label>Class</label><select id="dash-att-pdf-class">${clsSelectOpts(attPdfCls)}</select></div>
-          <div class="field" style="margin-bottom:0;"><label>Batch</label><select id="dash-att-pdf-batch">${batchSelectOpts(attPdfBatch)}</select></div>
-          <div class="field" style="margin-bottom:0;"><label>Date</label><input type="date" id="dash-att-pdf-date" value="${esc(attPdfDate)}"></div>
-        </div>
-        <button type="button" class="btn teal full" id="dash-att-pdf-btn">Download Attendance PDF</button>
+      <h2>📄 Attendance Record PDF</h2>
+      <div class="grid cols-3" style="margin-bottom:10px;">
+        <div class="field" style="margin-bottom:0;"><label>Class</label><select id="dash-att-pdf-class">${clsSelectOpts(attPdfCls)}</select></div>
+        <div class="field" style="margin-bottom:0;"><label>Batch</label><select id="dash-att-pdf-batch">${batchSelectOpts(attPdfBatch)}</select></div>
+        <div class="field" style="margin-bottom:0;"><label>Date</label><input type="date" id="dash-att-pdf-date" value="${esc(attPdfDate)}"></div>
       </div>
-
-      <div class="pdf-section" style="margin-bottom:0;">
-        <h3>💵 Fees Record PDF</h3>
-        <div class="grid cols-3" style="margin-bottom:10px;">
-          <div class="field" style="margin-bottom:0;"><label>Class</label><select id="dash-fee-pdf-class">${clsSelectOpts(feePdfCls)}</select></div>
-          <div class="field" style="margin-bottom:0;"><label>Batch</label><select id="dash-fee-pdf-batch">${batchSelectOpts(feePdfBatch)}</select></div>
-          <div class="field" style="margin-bottom:0;"><label>Month</label><input type="month" id="dash-fee-pdf-month" value="${esc(feePdfMonth)}"></div>
-        </div>
-        <div class="grid cols-2">
-          <button type="button" class="btn amber" id="dash-fee-pdf-month-btn">Month Fees PDF</button>
-          <button type="button" class="btn secondary" id="dash-fee-pdf-all-btn">All Months PDF</button>
-        </div>
-      </div>
+      <button type="button" class="btn teal full" id="dash-att-pdf-btn">Download Attendance PDF</button>
     </div>
+
+    ${window.RBPdfs ? RBPdfs.renderFeesPdfPanelHtml({ isCoaching: true, classList: selClasses, sections: batches, students: pool, defaultClass: ui.fpdfClass||'', defaultSection: ui.fpdfSection||'', defaultMonth: dashMonth, defaultDate: today, period: ui.fpdfPeriod||'month' }) : ''}
 
     ${pool.length===0 ? `
     <div class="card">
       <h2>Get started</h2>
-      <p class="hint" style="margin-bottom:10px;">Add your Class 11 or 12 students (Batch A, B, or C) to start tracking attendance % and fee collection.</p>
+      <p class="hint" style="margin-bottom:10px;">Add students to ${esc(clsRangeLabel)} to start tracking attendance % and fee collection.</p>
       <button type="button" class="btn amber" data-nav="students">+ Add first student</button>
     </div>` : ''}
   `;
@@ -4125,18 +4665,19 @@ saveStudent = function(d){
   }
 };
 
-// ---------- Coaching Quick Filter Chips (Strictly Class 11 & 12) ----------
+// ---------- Coaching Quick Filter Chips (Selected Classes 1–12) ----------
 function coachingChipBar(target){
   const activeCls = target === 'students' ? ui.studentFilter.class : (target === 'attendance' ? ui.attendanceFilter.class : ui.feesFilter.class);
   const activeBatch = target === 'students' ? ui.studentFilter.section : (target === 'attendance' ? ui.attendanceFilter.section : ui.feesFilter.section);
-  const classes = ['11','12'];
+  const classes = selectedCoachingClasses();
   const batches = allCoachingBatches();
+  const allLbl = classes.length > 2 ? `All (${classes[0]}–${classes[classes.length-1]})` : `All (${classes.join(' & ')})`;
   return `
     <div style="margin-bottom:8px;">
       <div class="hint" style="margin-bottom:4px;">Quick filter — Class</div>
       <div class="chip-bar">
-        <button type="button" class="chip-btn ${!activeCls?'on':''}" data-qc="${target}::class::">All (11 &amp; 12)</button>
-        ${classes.map(c=>`<button type="button" class="chip-btn ${activeCls===c?'on':''}" data-qc="${target}::class::${c}">Class ${c}</button>`).join('')}
+        <button type="button" class="chip-btn ${!activeCls?'on':''}" data-qc="${target}::class::">${esc(allLbl)}</button>
+        ${classes.map(c=>`<button type="button" class="chip-btn ${activeCls===c?'on':''}" data-qc="${target}::class::${esc(c)}">Class ${esc(c)}</button>`).join('')}
       </div>
       <div class="hint" style="margin-bottom:4px;">Quick filter — Batch</div>
       <div class="chip-bar" style="margin-bottom:4px;">
@@ -4154,7 +4695,9 @@ function renderCoachingAutoMsg(){
   const hookKey = stored(WA_HOOK_KEY, '');
   const receipts = state.feeReceipts || [];
   const batches = allCoachingBatches();
-  const sampleStudent = state.students[0] || { name:'Rahul', class:'12', section:'A' };
+  const selClasses = selectedCoachingClasses();
+  const selSubjects = Array.isArray(state.coachingSubjects) ? state.coachingSubjects : [];
+  const sampleStudent = state.students[0] || { name:'Rahul', class:selClasses[0]||'12', section:'A' };
   const sampleMsg = formatFeeReceiptMsg(sampleStudent, 1500, ['2026-11','2026-12'], ui.draft.waTemplate ?? cfg.template);
   const inst = state.institute || {};
   const a = autoCfg();
@@ -4177,9 +4720,11 @@ function renderCoachingAutoMsg(){
         <button type="button" class="tog ${cfg.autoFeeMsg!==false?'on':''}" id="wa-auto-toggle" aria-label="Auto fee message"></button>
       </div>
       <div class="field"><label>Coaching center name</label><input data-d="cName" value="${val('cName', inst.name||'')}" placeholder="e.g. Sharma Maths Coaching"></div>
-      <div class="grid cols-2">
-        <div class="field"><label>Class 11 monthly fee (₹)</label><input type="number" min="0" data-d="cFee11" value="${val('cFee11', coachingRateForClass('11')||'')}" placeholder="e.g. 1500"></div>
-        <div class="field"><label>Class 12 monthly fee (₹)</label><input type="number" min="0" data-d="cFee12" value="${val('cFee12', coachingRateForClass('12')||'')}" placeholder="e.g. 2000"></div>
+      ${renderCoachingClassSubjectPickerHtml('auto', selClasses, selSubjects)}
+      <div class="field"><label>Default monthly fee per class (₹)</label>
+        <div class="grid cols-2">
+          ${selClasses.map(c=>`<div class="field" style="margin-bottom:4px;"><label>Class ${esc(c)} ₹/mo</label><input type="number" min="0" data-d="cFee_${esc(c)}" data-c-fee="${esc(c)}" value="${val('cFee_'+c, coachingRateForClass(c)||'')}" placeholder="e.g. ${Number(c)>=11?1500:1000}"></div>`).join('')}
+        </div>
       </div>
       <div class="field">
         <label>Fee message template</label>
@@ -4585,8 +5130,8 @@ render = () => {
   const app = document.getElementById('app');
   if(!app) return;
 
-  // Bind Dual WhatsApp Receipt Modal
-  if(ui.waModal){
+  // Bind Dual WhatsApp Receipt Modal (Coaching mode only)
+  if(ui.waModal && isCoaching()){
     app.insertAdjacentHTML('beforeend', renderWaModal());
     app.querySelectorAll('[data-close-wa-modal]').forEach(el=>el.onclick = ()=>{ ui.waModal = null; render(); });
     const rec = (state.feeReceipts||[]).find(r=>r.id===ui.waModal.receiptId);
@@ -4628,15 +5173,105 @@ render = () => {
         render();
       }, 700);
     });
+  } else if(ui.waModal && !isCoaching()){
+    ui.waModal = null;
   }
 
   if(!ui.currentUser || ui.currentUser.role==='student' || ui.preview) return;
+
+  // Bind Notification Bell & Drawer for ALL staff modes
+  if(window.RBNotif && typeof bindNotifEvents === 'function'){
+    const staffNotifs = RBNotif.notificationsForStaff(state, ui.currentUser, { isCoaching: isCoaching() });
+    bindNotifEvents(staffNotifs, notifUserKey());
+  }
 
   // PDF Download buttons (on Attendance/Fees tabs)
   app.querySelectorAll('[data-dl-att-pdf]').forEach(el=>el.onclick = ()=>downloadAttendancePdf());
   app.querySelectorAll('[data-dl-fee-pdf]').forEach(el=>el.onclick = ()=>downloadFeesPdf(el.dataset.dlFeePdf));
 
-  // Direct WA receipt button on Fees tab rows
+  // Individual Student Fancy Fee Statement PDF shortcut (all modes)
+  app.querySelectorAll('[data-dl-student-fee-pdf]').forEach(el=>el.onclick = async ()=>{
+    if(!window.RBPdfs) return;
+    const stu = state.students.find(x=>x.id===el.dataset.dlStudentFeePdf);
+    if(!stu) return;
+    const range = RBPdfs.getPeriodRange('year', todayStr().slice(0, 4));
+    await RBPdfs.downloadFancyStudentFeesPdf({
+      student: stu, range, institute: state.institute||{},
+      classRateFn: isCoaching() ? coachingRateForClass : (()=>0),
+      feeReceipts: state.feeReceipts||[], loadPdfLib, isCoaching: isCoaching()
+    });
+  });
+
+  // Fancy Weekly / Monthly / Quarterly / Yearly Fees PDF Panel bindings (all modes)
+  const fpdfPeriodEl = document.getElementById('fpdf-period');
+  if(fpdfPeriodEl && window.RBPdfs){
+    const getFpdfRange = () => {
+      const p = fpdfPeriodEl.value || 'month';
+      if(p === 'week') return RBPdfs.getPeriodRange('week', (document.getElementById('fpdf-week')||{}).value || todayStr());
+      if(p === 'quarter'){
+        const q = (document.getElementById('fpdf-quarter')||{}).value || 'Q1';
+        const qy = (document.getElementById('fpdf-qyear')||{}).value || todayStr().slice(0,4);
+        return RBPdfs.getPeriodRange('quarter', `${qy}-${q}`);
+      }
+      if(p === 'year') return RBPdfs.getPeriodRange('year', (document.getElementById('fpdf-year')||{}).value || todayStr().slice(0,4));
+      return RBPdfs.getPeriodRange('month', (document.getElementById('fpdf-month')||{}).value || monthStr());
+    };
+    const syncFpdfPeriodUi = () => {
+      const p = fpdfPeriodEl.value || 'month';
+      ui.fpdfPeriod = p;
+      app.querySelectorAll('[data-fpdf-wrap]').forEach(w=>{ w.style.display = w.dataset.fpdfWrap===p ? '' : 'none'; });
+    };
+    fpdfPeriodEl.onchange = syncFpdfPeriodUi;
+    syncFpdfPeriodUi();
+    const fpdfClsEl = document.getElementById('fpdf-class');
+    const fpdfSecEl = document.getElementById('fpdf-section');
+    const fpdfStuEl = document.getElementById('fpdf-student');
+    const filterFpdfStudents = () => {
+      const cls = fpdfClsEl ? fpdfClsEl.value : '';
+      const sec = fpdfSecEl ? fpdfSecEl.value : '';
+      return scopedPool().filter(s => (!cls || String(s.class)===String(cls)) && (!sec || String(s.section)===String(sec)));
+    };
+    const refreshFpdfStuOpts = () => {
+      if(!fpdfStuEl) return;
+      const list = filterFpdfStudents();
+      const prev = fpdfStuEl.value;
+      fpdfStuEl.innerHTML = list.length
+        ? list.map(s=>`<option value="${esc(s.id)}">${esc(s.name)} (${esc(isCoaching() ? groupLabel(s) : 'Class '+s.class+'-'+s.section)})</option>`).join('')
+        : '<option value="">No matching students</option>';
+      if(prev && list.some(s=>s.id===prev)) fpdfStuEl.value = prev;
+    };
+    if(fpdfClsEl) fpdfClsEl.onchange = ()=>{ ui.fpdfClass = fpdfClsEl.value; refreshFpdfStuOpts(); };
+    if(fpdfSecEl) fpdfSecEl.onchange = ()=>{ ui.fpdfSection = fpdfSecEl.value; refreshFpdfStuOpts(); };
+    const dlClsBtn = document.getElementById('fpdf-dl-class');
+    if(dlClsBtn) dlClsBtn.onclick = async ()=>{
+      const list = filterFpdfStudents();
+      if(!list.length) return showToast('No students match the selected class');
+      const cls = fpdfClsEl ? fpdfClsEl.value : '';
+      const sec = fpdfSecEl ? fpdfSecEl.value : '';
+      await RBPdfs.downloadFancyClassFeesPdf({
+        students: list, range: getFpdfRange(), institute: state.institute||{},
+        classLabel: cls ? ('Class ' + cls) : 'All Classes',
+        sectionLabel: sec ? (isCoaching() ? batchLabel(sec) : 'Section ' + sec) : '',
+        classRateFn: isCoaching() ? coachingRateForClass : (()=>0),
+        feeReceipts: state.feeReceipts||[], loadPdfLib, isCoaching: isCoaching()
+      });
+    };
+    const dlStuBtn = document.getElementById('fpdf-dl-student');
+    if(dlStuBtn) dlStuBtn.onclick = async ()=>{
+      const sid = fpdfStuEl ? fpdfStuEl.value : '';
+      const stu = state.students.find(x=>x.id===sid);
+      if(!stu) return showToast('Select a student first');
+      await RBPdfs.downloadFancyStudentFeesPdf({
+        student: stu, range: getFpdfRange(), institute: state.institute||{},
+        classRateFn: isCoaching() ? coachingRateForClass : (()=>0),
+        feeReceipts: state.feeReceipts||[], loadPdfLib, isCoaching: isCoaching()
+      });
+    };
+  }
+
+  if(!isCoaching()) return;
+
+  // Direct WA receipt button on Fees tab rows (Coaching mode only)
   app.querySelectorAll('[data-wa-fee]').forEach(el=>el.onclick = ()=>{
     const [sid, month] = el.dataset.waFee.split('::');
     const s = state.students.find(x=>x.id===sid);
@@ -4649,7 +5284,7 @@ render = () => {
     triggerFeeReceipt(s, amt, [month], f.status, true);
   });
 
-  // Profile modal quick fee button
+  // Profile modal quick fee button (Coaching mode only)
   app.querySelectorAll('[data-quick-fee-from-profile]').forEach(el=>el.onclick = ()=>{
     const studentId = el.dataset.quickFeeFromProfile;
     const s = state.students.find(x=>x.id===studentId);
@@ -4663,7 +5298,10 @@ render = () => {
     render();
   });
 
-  if(!isCoaching()) return;
+  // Bind coaching subject checkbox pill visual toggle inside student modal
+  app.querySelectorAll('label.sub-chip input.f-subject').forEach(chk=>{
+    chk.onchange = ()=>{ chk.closest('label.sub-chip').classList.toggle('on', chk.checked); };
+  });
 
   // Bind [data-d] inputs since decorate() returns early in coaching mode
   app.querySelectorAll('[data-d]').forEach(i=>i.oninput = ()=>{ ui.draft[i.dataset.d] = i.value; });
@@ -4673,9 +5311,11 @@ render = () => {
     const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
     on('dash-fee-month', 'onchange', e=>{ if(e.target.value){ ui.dashFeeMonth = e.target.value; render(); } });
     on('dash-save-class-fees', 'onclick', async ()=>{
-      const f11 = Math.max(0, parseFloat(document.getElementById('dash-fee-11').value) || 0);
-      const f12 = Math.max(0, parseFloat(document.getElementById('dash-fee-12').value) || 0);
-      state.coachingClassFees = Object.assign({ '11':0, '12':0 }, state.coachingClassFees || {}, { '11':f11, '12':f12 });
+      const next = Object.assign({}, state.coachingClassFees || {});
+      document.querySelectorAll('[data-dash-class-fee]').forEach(inp=>{
+        next[inp.dataset.dashClassFee] = Math.max(0, parseFloat(inp.value) || 0);
+      });
+      state.coachingClassFees = next;
       await saveState(false); render();
     });
     on('dash-att-pdf-class', 'onchange', e=>{ ui.dashAttPdfClass = e.target.value; });
@@ -4687,15 +5327,6 @@ render = () => {
         date: document.getElementById('dash-att-pdf-date').value || todayStr()
       });
     });
-    on('dash-fee-pdf-class', 'onchange', e=>{ ui.dashFeePdfClass = e.target.value; });
-    on('dash-fee-pdf-batch', 'onchange', e=>{ ui.dashFeePdfBatch = e.target.value; });
-    on('dash-fee-pdf-month', 'onchange', e=>{ ui.dashFeePdfMonth = e.target.value; });
-    const runFeePdf = mode => downloadFeesPdf(mode, {
-      filter: { class: document.getElementById('dash-fee-pdf-class').value, stream:'', section: document.getElementById('dash-fee-pdf-batch').value },
-      month: document.getElementById('dash-fee-pdf-month').value || monthStr()
-    });
-    on('dash-fee-pdf-month-btn', 'onclick', ()=>runFeePdf('month'));
-    on('dash-fee-pdf-all-btn', 'onclick', ()=>runFeePdf('all'));
   }
 
   // Inject quick Class 11/12 & Batch A/B/C filter chips on Students, Attendance, Fees
@@ -4822,18 +5453,35 @@ render = () => {
       const paids = ef.status==='paid' ? amounts : (ef.status==='partial' ? splitAmountEvenly(totalPaid, months.length) : months.map(()=>0));
 
       if(!s.fees) s.fees = [];
+      const paidDate = todayStr();
       months.forEach((m, i)=>{
         const rec = { month:m, amount:amounts[i], status:ef.status, paidAmount:paids[i] };
+        if(ef.status !== 'unpaid') rec.paidAt = paidDate;
         const idx = s.fees.findIndex(f=>f.month===m);
         if(idx > -1) s.fees[idx] = rec; else s.fees.push(rec);
       });
+      if(window.RBNotif){
+        pushNotifSafe([RBNotif.makeNotification({
+          type: 'fee',
+          audience: 'both',
+          title: `Fee ${feeStatusLabel(ef.status)}: ${s.name}`,
+          body: `${s.name} (${groupLabel(s)}) · ${months.map(formatMonth).join(', ')} · ${money(totalPaid)} / ${money(totalAmount)} (${feeStatusLabel(ef.status)}).`,
+          studentId: s.id,
+          cls: s.class,
+          stream: s.stream || '',
+          section: s.section,
+          refId: months[months.length-1],
+          by: ui.currentUser ? ui.currentUser.username : '',
+          dedupeKey: `fee|${months.join(',')}|${s.id}`
+        })]);
+      }
       const shouldSend = ef.status !== 'unpaid' && ef.sendWa && totalPaid > 0;
       const sendStatus = ef.status;
       ui.editingFee = null;
-      await saveState(true);
       if(shouldSend){
         await triggerFeeReceipt(s, totalPaid, months, sendStatus, false);
       } else {
+        await saveState(true);
         render();
         showToast('Fee record saved');
       }
@@ -4875,19 +5523,26 @@ render = () => {
         await saveState(true); render();
       };
     }
+    bindCoachingClassSubjectPicker('auto');
     const saveWaBtn = document.getElementById('wa-settings-save');
     if(saveWaBtn) saveWaBtn.onclick = async ()=>{
       const cName = (ui.draft.cName ?? (state.institute||{}).name ?? '').trim();
       state.institute = Object.assign({ name:'', address:'', phone:'', principal:'', logo:'' }, state.institute, { name:cName });
-      const prevFees = state.coachingClassFees || { '11':0, '12':0 };
-      const f11 = ui.draft.cFee11 !== undefined ? Math.max(0, parseFloat(ui.draft.cFee11)||0) : (Number(prevFees['11'])||0);
-      const f12 = ui.draft.cFee12 !== undefined ? Math.max(0, parseFloat(ui.draft.cFee12)||0) : (Number(prevFees['12'])||0);
-      state.coachingClassFees = Object.assign({ '11':0, '12':0 }, prevFees, { '11':f11, '12':f12 });
+      const nextFees = Object.assign({}, state.coachingClassFees || {});
+      document.querySelectorAll('[data-c-fee]').forEach(inp=>{
+        const cls = inp.dataset.cFee;
+        nextFees[cls] = Math.max(0, parseFloat(inp.value) || 0);
+        delete ui.draft['cFee_' + cls];
+      });
+      state.coachingClassFees = nextFees;
+      state.coachingClasses = selectedCoachingClasses();
+      if(!Array.isArray(state.coachingSubjects)) state.coachingSubjects = [];
+      applyType();
       state.waSettings = Object.assign(waCfg(), {
         template: (ui.draft.waTemplate ?? waCfg().template ?? DEFAULT_FEE_TPL).trim() || DEFAULT_FEE_TPL
       });
-      delete ui.draft.cName; delete ui.draft.cFee11; delete ui.draft.cFee12; delete ui.draft.waTemplate;
-      await saveState(false); render();
+      delete ui.draft.cName; delete ui.draft.waTemplate;
+      await saveState(false, { immediate: true }); render();
     };
 
     const addBatchBtn = document.getElementById('add-batch-btn');
