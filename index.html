@@ -2217,6 +2217,7 @@ function renderStudentProfileModal(){
           student: s,
           templates: RBFingerprint.getStudentTemplates(state, s.id),
           unlocked: !!(typeof _fpCryptoKey !== 'undefined' && _fpCryptoKey),
+          customVault: RBFingerprint.isCustomPassphraseVault(state),
           isCoaching: coaching,
           esc
         })}</div>` : ''}
@@ -5732,13 +5733,98 @@ let _fpMgr = null;
 let _fpLastRenderSig = '';
 let _fpScannerAdapter = null;
 
+let _fpAutoDetectDone = false;
+
 function _fpEnsureCaps(){
   if(_fpCaps || _fpCapsLoading || !window.RBFingerprint) return;
   _fpCapsLoading = true;
   RBFingerprint.detectCapabilities().then(c=>{
     _fpCaps = c; _fpCapsLoading = false;
-    if(ui.attView === 'fp') render();
   }).catch(()=>{ _fpCapsLoading = false; });
+}
+
+function _fpUpdateConnPill(){
+  const pill = document.getElementById('fp-conn-pill');
+  if(!pill) return;
+  const mode = (_fpAdapterConfig()||{}).mode || 'secugen-webapi';
+  if(mode === 'demo-simulator'){
+    pill.className = 'pill leave';
+    pill.textContent = 'Demo Test Mode';
+  } else if(ui.fpConnOk){
+    pill.className = 'pill present';
+    pill.textContent = '🟢 ' + (ui.fpConnStatus || 'Scanner ready');
+  } else if(ui.fpAutoProbing){
+    pill.className = 'pill unmarked';
+    pill.textContent = 'Checking scanner…';
+  } else {
+    pill.className = 'pill unmarked';
+    pill.textContent = '🔌 Plug in scanner';
+  }
+}
+
+async function _fpEnsureAutoVault(){
+  if(_fpCryptoKey) return { ok: true, key: _fpCryptoKey };
+  if(!window.RBFingerprint) return { ok: false, error: 'Fingerprint module not loaded.' };
+  const res = await RBFingerprint.ensureAutoVault(state, _fpAdapterConfig());
+  if(res && res.ok && res.key){
+    _fpCryptoKey = res.key;
+    if(res.created) await saveState(true, { immediate: true });
+    return res;
+  }
+  return res || { ok: false, error: 'Could not initialize protection.' };
+}
+
+async function _fpAutoDetect(force){
+  if(!window.RBFingerprint) return null;
+  const cfg = _fpAdapterConfig();
+  if(cfg.mode === 'demo-simulator'){
+    ui.fpConnOk = true;
+    ui.fpConnStatus = 'Demo Test Mode';
+    _fpUpdateConnPill();
+    return { ok: true, mode: 'demo-simulator', bridgeUrl: '', label: 'Demo Test Mode' };
+  }
+  if(!force && (_fpAutoDetectDone || ui.fpAutoProbing)) return null;
+  _fpAutoDetectDone = true;
+  ui.fpAutoProbing = true;
+  _fpUpdateConnPill();
+  try{
+    let found;
+    if(cfg.mode === 'generic-bridge'){
+      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
+      if(!chk.ok){
+        found = { ok: false, error: chk.error || 'Invalid Bridge URL' };
+      } else {
+        const ad = RBFingerprint.createScannerAdapter(cfg);
+        const st = await ad.checkStatus();
+        found = (st && st.ok) ? { ok: true, mode: cfg.mode, bridgeUrl: cfg.bridgeUrl, label: 'Scanner ready' } : { ok: false, error: RBFingerprint.MESSAGES.disconnected };
+      }
+    } else {
+      found = await RBFingerprint.autoDetectScanner({ preferredMode: cfg.mode, preferredUrl: cfg.bridgeUrl, timeoutMs: 1400 });
+    }
+    ui.fpAutoProbing = false;
+    if(found && found.ok){
+      ui.fpScannerMode = found.mode;
+      ui.fpBridgeUrl = found.bridgeUrl;
+      ui.fpConnOk = true;
+      ui.fpConnStatus = 'Scanner ready';
+      if(state.fpMeta && (state.fpMeta.scannerMode !== found.mode || state.fpMeta.bridgeUrl !== found.bridgeUrl)){
+        state.fpMeta.scannerMode = found.mode;
+        state.fpMeta.bridgeUrl = found.bridgeUrl;
+        saveState(true);
+      }
+    } else {
+      ui.fpConnOk = false;
+      ui.fpConnStatus = '';
+    }
+    _fpUpdateConnPill();
+    return found;
+  }catch(e){
+    ui.fpAutoProbing = false;
+    ui.fpConnOk = false;
+    ui.fpConnStatus = '';
+    _fpUpdateConnPill();
+    return { ok: false, error: 'No USB fingerprint scanner detected.' };
+  }
 }
 
 function _fpBeep(kind){
@@ -5846,22 +5932,29 @@ function bindFingerprintEvents(app){
   const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
   app.querySelectorAll('[data-att-view]').forEach(b=>b.onclick = ()=>{
     ui.attView = b.dataset.attView;
-    if(ui.attView === 'fp') _fpEnsureCaps();
+    if(ui.attView === 'fp'){ _fpEnsureCaps(); _fpAutoDetectDone = false; }
     render();
   });
 
-  // Vault init / unlock / lock (key stays ONLY in RAM, never saved in Firestore/localStorage)
+  if(ui.tab === 'attendance' && ui.attView === 'fp' && (!_fpMgr || !_fpMgr.isActive())){
+    _fpAutoDetect(false);
+  }
+
+  // Optional custom passphrase lock inside Advanced Settings (never required for normal zero-setup use)
   on('fp-vault-init-btn', 'onclick', async ()=>{
+    if(!RBFingerprint.isCustomPassphraseVault(state) && Object.keys(state.fpTemplates||{}).length > 0){
+      return showToast('Remove existing fingerprints before setting a custom passphrase so no templates become unreadable.');
+    }
     const p1 = (document.getElementById('fp-vault-pass')||{}).value || '';
     const p2 = (document.getElementById('fp-vault-pass2')||{}).value || '';
     if(p1.length < RBFingerprint.MIN_PASSPHRASE_LEN) return showToast('Passphrase must be at least 6 characters');
     if(p1 !== p2) return showToast('Passphrases do not match');
     const cfg = _fpAdapterConfig();
     const res = await RBFingerprint.initVault(state, p1, cfg);
-    if(!res || !res.ok) return showToast((res && res.error) || 'Could not initialize vault');
+    if(!res || !res.ok) return showToast((res && res.error) || 'Could not enable custom passphrase');
     _fpCryptoKey = res.key;
     await saveState(true, { immediate: true });
-    showToast('Biometric vault created & unlocked ✓');
+    showToast('Custom passphrase lock enabled ✓');
     render();
   });
   on('fp-vault-unlock-btn', 'onclick', async ()=>{
@@ -5869,24 +5962,27 @@ function bindFingerprintEvents(app){
     const res = await RBFingerprint.unlockVault(state, p);
     if(!res || !res.ok) return showToast((res && res.error) || 'Wrong passphrase');
     _fpCryptoKey = res.key;
-    showToast('Vault unlocked ✓');
+    showToast('Unlocked ✓');
     render();
   });
   on('fp-vault-lock-btn', 'onclick', ()=>{
     if(_fpMgr) _fpMgr.closeSession('manual');
     _fpCryptoKey = null;
-    showToast('Vault locked & RAM templates cleared');
+    showToast('Locked');
     render();
   });
 
-  // Scanner configuration
+  // Advanced scanner configuration
   on('fp-scanner-mode', 'onchange', e=>{
     ui.fpScannerMode = e.target.value;
+    ui.fpConnOk = false; ui.fpConnStatus = '';
+    _fpAutoDetectDone = false;
     if(state.fpMeta){ state.fpMeta.scannerMode = e.target.value; saveState(true); }
     render();
   });
   on('fp-bridge-url', 'onchange', e=>{
     ui.fpBridgeUrl = e.target.value.trim();
+    _fpAutoDetectDone = false;
     if(state.fpMeta){ state.fpMeta.bridgeUrl = ui.fpBridgeUrl; saveState(true); }
   });
   on('fp-test-conn-btn', 'onclick', async ()=>{
@@ -5898,9 +5994,20 @@ function bindFingerprintEvents(app){
     try{
       const adapter = RBFingerprint.createScannerAdapter(cfg);
       const st = await adapter.checkStatus();
-      if(st && st.ok) showToast(adapter.isSimulator ? 'Demo Test Simulator ready (no real hardware)' : 'Scanner connected ✓');
-      else showToast((st && st.error) || RBFingerprint.MESSAGES.disconnected);
+      if(st && st.ok){
+        ui.fpConnOk = true;
+        ui.fpConnStatus = adapter.isSimulator ? 'Demo Test Mode' : 'Scanner ready';
+        showToast(adapter.isSimulator ? 'Demo Test Simulator ready (no real hardware)' : 'Scanner connected ✓');
+      } else {
+        ui.fpConnOk = false;
+        ui.fpConnStatus = 'Disconnected';
+        showToast((st && st.error) || RBFingerprint.MESSAGES.disconnected);
+      }
+      _fpUpdateConnPill();
     }catch(e){
+      ui.fpConnOk = false;
+      ui.fpConnStatus = 'Disconnected';
+      _fpUpdateConnPill();
       showToast(RBFingerprint.MESSAGES.disconnected);
     }
   });
@@ -5911,20 +6018,9 @@ function bindFingerprintEvents(app){
   on('fp-section', 'onchange', e=>{ ui.fpSection = e.target.value; render(); });
   on('fp-duration', 'onchange', e=>{ ui.fpDuration = Number(e.target.value) || 20; });
 
-  // Start continuous 20-minute Fingerprint Attendance Session
+  // Start continuous 20-minute Fingerprint Attendance Session (zero-setup plug & play!)
   on('fp-start-btn', 'onclick', async ()=>{
-    if(!_fpCryptoKey) return showToast('Unlock the biometric vault first');
-    const verifyTeacherEl = document.getElementById('fp-verify-teacher');
-    if(verifyTeacherEl && verifyTeacherEl.checked && _fpCaps && _fpCaps.platformAuth && window.PublicKeyCredential){
-      try{
-        const challenge = new Uint8Array(16);
-        crypto.getRandomValues(challenge);
-        await navigator.credentials.get({ publicKey: { challenge, timeout: 30000, userVerification: 'required' } });
-      }catch(e){
-        // Graceful fallback note if browser has no registered passkey for this origin yet
-        showToast('No phone passkey saved on this site yet — continuing with logged-in teacher account');
-      }
-    }
+    const startBtn = document.getElementById('fp-start-btn');
     const assignments = currentAssignments();
     const cls = String(ui.fpClass || (assignments && assignments[0] ? assignments[0].class : CLASS_LIST[0] || ''));
     const stream = isCoaching() ? '' : String(ui.fpStream || '');
@@ -5934,21 +6030,52 @@ function bindFingerprintEvents(app){
     }
     const studentsInGroup = scopedPool().filter(s => String(s.class)===cls && String(s.section)===section && (!stream || String(s.stream||'')===stream));
     if(!studentsInGroup.length) return showToast('No students found in this class and section');
-    const cfg = _fpAdapterConfig();
-    if(cfg.mode !== 'demo-simulator'){
-      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
-      if(!chk.ok) return showToast(chk.error || 'Invalid Bridge URL');
+
+    if(startBtn){ startBtn.disabled = true; startBtn.textContent = 'Connecting scanner…'; }
+    try{
+      // Automatically initialize/unlock template protection unless admin enabled a custom passphrase lock
+      const vaultRes = await _fpEnsureAutoVault();
+      if(!vaultRes || !vaultRes.ok){
+        if(vaultRes && vaultRes.needsPassphrase) showToast('Enter your custom vault passphrase above to unlock.');
+        else showToast((vaultRes && vaultRes.error) || 'Could not start fingerprint session');
+        return;
+      }
+
+      const verifyTeacherEl = document.getElementById('fp-verify-teacher');
+      if(verifyTeacherEl && verifyTeacherEl.checked && _fpCaps && _fpCaps.platformAuth && window.PublicKeyCredential){
+        try{
+          const challenge = new Uint8Array(16);
+          crypto.getRandomValues(challenge);
+          await navigator.credentials.get({ publicKey: { challenge, timeout: 30000, userVerification: 'required' } });
+        }catch(e){
+          showToast('No phone passkey saved on this site yet — continuing with logged-in teacher account');
+        }
+      }
+
+      let cfg = _fpAdapterConfig();
+      if(cfg.mode !== 'demo-simulator'){
+        const found = await _fpAutoDetect(true);
+        if(!found || !found.ok){
+          showToast('No USB scanner detected — plug in your scanner and tap Start again.');
+          return;
+        }
+        cfg = { mode: found.mode, bridgeUrl: found.bridgeUrl };
+      }
+
+      const groupCache = await RBFingerprint.loadGroupSessionCache({ state, cryptoKey: _fpCryptoKey, cls, stream, section });
+      _fpScannerAdapter = RBFingerprint.createScannerAdapter(cfg);
+      const mgr = _fpMakeMgr();
+      const durationMinutes = Number(ui.fpDuration) || RBFingerprint.DEFAULT_SESSION_MINUTES;
+      _fpLastRenderSig = '';
+      mgr.startSession({
+        cls, stream, section, studentsInGroup, groupCache, adapter: _fpScannerAdapter,
+        durationMinutes, teacherName: ui.currentUser ? ui.currentUser.username : '', date: todayStr()
+      });
+      render();
+    } finally {
+      const btnNow = document.getElementById('fp-start-btn');
+      if(btnNow){ btnNow.disabled = false; btnNow.textContent = 'Start Fingerprint Attendance'; }
     }
-    const groupCache = await RBFingerprint.loadGroupSessionCache({ state, cryptoKey: _fpCryptoKey, cls, stream, section });
-    _fpScannerAdapter = RBFingerprint.createScannerAdapter(cfg);
-    const mgr = _fpMakeMgr();
-    const durationMinutes = Number(ui.fpDuration) || RBFingerprint.DEFAULT_SESSION_MINUTES;
-    _fpLastRenderSig = '';
-    mgr.startSession({
-      cls, stream, section, studentsInGroup, groupCache, adapter: _fpScannerAdapter,
-      durationMinutes, teacherName: ui.currentUser ? ui.currentUser.username : '', date: todayStr()
-    });
-    render();
   });
 
   on('fp-close-btn', 'onclick', ()=>{ if(_fpMgr) _fpMgr.closeSession('manual'); });
@@ -5981,10 +6108,9 @@ function bindFingerprintEvents(app){
     render();
   });
 
-  // Student Profile Fingerprint Registration & Removal
+  // Student Profile Fingerprint Registration & Removal (auto-unlocks & auto-detects scanner!)
   const enrollBtn = document.getElementById('fp-enroll-btn');
   if(enrollBtn) enrollBtn.onclick = async ()=>{
-    if(!_fpCryptoKey) return showToast('Unlock the biometric vault in Attendance → Fingerprint Session first');
     const sid = enrollBtn.dataset.fpEnrollStudent;
     const stu = state.students.find(x=>x.id===sid);
     if(!stu) return;
@@ -5992,13 +6118,18 @@ function bindFingerprintEvents(app){
     const consentGiven = !!((document.getElementById('fp-enroll-consent')||{}).checked);
     const consentBy = ((document.getElementById('fp-enroll-consent-by')||{}).value || stu.guardianName || '').trim();
     if(!consentGiven) return showToast('Parental / guardian consent is required before registering a fingerprint.');
-    const cfg = _fpAdapterConfig();
-    if(cfg.mode !== 'demo-simulator'){
-      const chk = RBFingerprint.validateBridgeUrl(cfg.bridgeUrl);
-      if(!chk.ok) return showToast(chk.error || 'Invalid Bridge URL');
-    }
     enrollBtn.disabled = true; enrollBtn.textContent = 'Scanning finger…';
     try{
+      const vaultRes = await _fpEnsureAutoVault();
+      if(!vaultRes || !vaultRes.ok){
+        return showToast(vaultRes && vaultRes.needsPassphrase ? 'Unlock your custom passphrase vault in Attendance → Fingerprint first.' : ((vaultRes && vaultRes.error) || 'Could not start fingerprint registration'));
+      }
+      let cfg = _fpAdapterConfig();
+      if(cfg.mode !== 'demo-simulator'){
+        const found = await _fpAutoDetect(true);
+        if(!found || !found.ok) return showToast('No USB scanner detected — plug in your scanner and try again.');
+        cfg = { mode: found.mode, bridgeUrl: found.bridgeUrl };
+      }
       const adapter = RBFingerprint.createScannerAdapter(cfg);
       let cap;
       if(adapter.isSimulator){

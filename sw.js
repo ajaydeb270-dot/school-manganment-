@@ -1,4 +1,4 @@
-const CACHE_NAME = 'roll-book-v11';
+const CACHE_NAME = 'roll-book-v12';
 const ASSETS = ['./index.html', './app-sync.js', './app-notifications.js', './app-pdfs.js', './app-fingerprint.js', './app-qr-attendance.js', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {

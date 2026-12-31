@@ -411,6 +411,103 @@
     }
   }
 
+  function isCustomPassphraseVault(state) {
+    var meta = state && state.fpMeta && typeof state.fpMeta === 'object' ? state.fpMeta : null;
+    return !!(meta && meta.salt && meta.checkIv && meta.checkCt && !meta.autoKey);
+  }
+
+  async function ensureAutoVault(state, opts) {
+    ensureFpState(state);
+    if (isCustomPassphraseVault(state)) {
+      return { ok: false, key: null, created: false, needsPassphrase: true, error: 'Enter your custom vault passphrase to unlock.' };
+    }
+    var subtle = getSubtle();
+    var prev = (state.fpMeta && typeof state.fpMeta === 'object') ? state.fpMeta : {};
+    var o = opts && typeof opts === 'object' ? opts : {};
+
+    if (prev.autoKey) {
+      try {
+        var existingBytes = base64ToBytes(prev.autoKey);
+        var existingKey = await subtle.importKey('raw', existingBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        if (prev.checkIv && prev.checkCt) {
+          var check = await decryptRawString(existingKey, { iv: prev.checkIv, ct: prev.checkCt });
+          if (check !== VAULT_SENTINEL) throw new Error('Vault check failed');
+        }
+        return { ok: true, key: existingKey, meta: prev, created: false, needsPassphrase: false, mode: 'auto' };
+      } catch (e) {
+        return { ok: false, key: null, created: false, needsPassphrase: false, error: 'Stored vault key could not be loaded.' };
+      }
+    }
+
+    // Zero-setup per-school random AES-256-GCM key so templates are encrypted without forcing a passphrase prompt.
+    var rawKey = randomBytes(32);
+    var newKey = await subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    var sentinelEnc = await encryptRawString(newKey, VAULT_SENTINEL);
+    state.fpMeta = {
+      version: 1,
+      mode: 'auto',
+      autoKey: bytesToBase64(rawKey),
+      checkIv: sentinelEnc.iv,
+      checkCt: sentinelEnc.ct,
+      scannerMode: o.scannerMode || prev.scannerMode || 'secugen-webapi',
+      bridgeUrl: o.bridgeUrl !== undefined ? String(o.bridgeUrl) : String(prev.bridgeUrl || ''),
+      updatedAt: new Date().toISOString()
+    };
+    return { ok: true, key: newKey, meta: state.fpMeta, created: true, needsPassphrase: false, mode: 'auto' };
+  }
+
+  async function autoDetectScanner(opts) {
+    var o = opts && typeof opts === 'object' ? opts : {};
+    var timeoutMs = Number(o.timeoutMs) > 0 ? Number(o.timeoutMs) : 1500;
+    var candidates = [];
+    function pushUnique(mode, bridgeUrl, label) {
+      if (!mode || mode === 'demo-simulator') return;
+      var url = String(bridgeUrl || '').trim();
+      if (!url) return;
+      for (var i = 0; i < candidates.length; i++) {
+        if (candidates[i].mode === mode && candidates[i].bridgeUrl === url) return;
+      }
+      candidates.push({ mode: mode, bridgeUrl: url, label: label || mode });
+    }
+    if (o.preferredMode && o.preferredMode !== 'demo-simulator') {
+      var prefDef = SCANNER_MODES.filter(function (m) { return m.id === o.preferredMode; })[0];
+      pushUnique(o.preferredMode, o.preferredUrl || (prefDef && prefDef.defaultUrl) || '', prefDef ? prefDef.label : o.preferredMode);
+    }
+    pushUnique('secugen-webapi', 'https://localhost:8443', 'SecuGen WebAPI (USB/OTG)');
+    pushUnique('mantra-local', 'https://localhost:8003', 'Mantra MFS100 Local Service');
+
+    var probePromises = candidates.map(function (c) {
+      var chk = validateBridgeUrl(c.bridgeUrl);
+      if (!chk.ok) return Promise.resolve(null);
+      var adapter;
+      try {
+        adapter = createScannerAdapter({ mode: c.mode, bridgeUrl: c.bridgeUrl, fetchImpl: o.fetchImpl || o.fetchFn });
+      } catch (e) {
+        return Promise.resolve(null);
+      }
+      var timer;
+      var timeoutP = new Promise(function (resolve) {
+        timer = setTimeout(function () { resolve(null); }, timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      var checkP = Promise.resolve().then(function () { return adapter.checkStatus(); }).then(function (st) {
+        clearTimeout(timer);
+        if (st && st.ok) return { ok: true, mode: c.mode, bridgeUrl: c.bridgeUrl, label: c.label };
+        return null;
+      }).catch(function () {
+        clearTimeout(timer);
+        return null;
+      });
+      return Promise.race([checkP, timeoutP]);
+    });
+
+    var results = await Promise.all(probePromises);
+    for (var r = 0; r < results.length; r++) {
+      if (results[r] && results[r].ok) return results[r];
+    }
+    return { ok: false, error: 'No USB fingerprint scanner detected.' };
+  }
+
   async function encryptTemplate(key, templateObj) {
     if (!key) throw new Error('Encryption key is required.');
     if (!templateObj || typeof templateObj !== 'object') {
@@ -1837,7 +1934,8 @@
     var studentsInGroup = Array.isArray(o.studentsInGroup) ? o.studentsInGroup : [];
 
     var meta = (state.fpMeta && typeof state.fpMeta === 'object') ? state.fpMeta : null;
-    var vaultReady = !!(meta && meta.salt && meta.checkIv && meta.checkCt);
+    var customVault = isCustomPassphraseVault(state);
+    var customVaultLocked = customVault && !unlocked;
     var scannerMode = (ui.fpScannerMode || (meta && meta.scannerMode) || 'secugen-webapi');
     var bridgeUrl = ui.fpBridgeUrl !== undefined
       ? String(ui.fpBridgeUrl)
@@ -1858,32 +1956,6 @@
     var auditList = Array.isArray(state.fpAudit) ? state.fpAudit.slice(0, 15) : [];
 
     var html = [];
-
-    // Device capability banner
-    html.push('<div class="card" style="border-left:4px solid var(--teal,#0EAE9E);">');
-    html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">');
-    html.push('<h2 style="margin:0;">Fingerprint Attendance</h2>');
-    if (caps) {
-      html.push('<div style="display:flex;gap:6px;flex-wrap:wrap;">');
-      html.push('<span class="pill ' + (caps.webCrypto ? 'present' : 'absent') + '">AES-256 Crypto: ' + (caps.webCrypto ? 'Ready' : 'Unavailable') + '</span>');
-      html.push('<span class="pill ' + (caps.platformAuth ? 'present' : 'unmarked') + '">Phone Sensor: ' + (caps.platformAuth ? 'Owner Verify Only' : 'Not Detected') + '</span>');
-      if (caps.isAndroid) {
-        html.push('<span class="pill unmarked">Android Device</span>');
-      }
-      html.push('</div>');
-    }
-    html.push('</div>');
-    html.push('<p class="hint" style="font-size:0.8rem;line-height:1.45;margin:0;">'
-      + esc(caps && caps.note ? caps.note : 'Built-in phone fingerprint sensors verify only the teacher/device owner. External USB/OTG or Wi-Fi scanners with an RD/WebAPI bridge are required for multi-student identification.')
-      + '</p>');
-    html.push('</div>');
-
-    // Demo test mode prominent notice when selected
-    if (scannerMode === 'demo-simulator') {
-      html.push('<div class="card" style="background:#FFF1D6;border-color:#FFB238;color:#7A4B00;">');
-      html.push('<strong>Demo Test Mode (Simulator Only)</strong> — No real biometric hardware is being read. Use this mode strictly to test attendance workflow.');
-      html.push('</div>');
-    }
 
     // Active Live Session Dashboard
     if (snap && snap.active) {
@@ -2029,65 +2101,29 @@
       html.push('</div>');
     }
 
-    // Vault setup / unlock card
-    html.push('<div class="card">');
-    html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">');
-    html.push('<h3 style="margin:0;">Encrypted Template Vault (AES-256-GCM)</h3>');
-    html.push('<span class="pill ' + (unlocked ? 'present' : (vaultReady ? 'leave' : 'unmarked')) + '">'
-      + (unlocked ? 'Unlocked in RAM' : (vaultReady ? 'Locked' : 'Not Set Up'))
-      + '</span>');
-    html.push('</div>');
-    if (!vaultReady) {
-      html.push('<p class="hint" style="margin-bottom:10px;">Create a vault passphrase (min ' + MIN_PASSPHRASE_LEN + ' characters). Fingerprint templates are encrypted with PBKDF2 (120,000 rounds) + AES-256-GCM. Raw images are never saved.</p>');
-      html.push('<div class="grid cols-2">');
-      html.push('<div class="field"><label for="fp-vault-pass">New Vault Passphrase</label><input id="fp-vault-pass" type="password" autocomplete="new-password" placeholder="At least 6 characters"></div>');
-      html.push('<div class="field"><label for="fp-vault-pass2">Confirm Passphrase</label><input id="fp-vault-pass2" type="password" autocomplete="new-password" placeholder="Repeat passphrase"></div>');
-      html.push('</div>');
-      html.push('<button type="button" id="fp-vault-init-btn" class="btn">Initialize Vault</button>');
-    } else if (!unlocked) {
-      html.push('<p class="hint" style="margin-bottom:10px;">Templates stay encrypted until unlocked. Enter your vault passphrase to decrypt only the selected class/section into memory.</p>');
-      html.push('<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">');
-      html.push('<div class="field" style="flex:1 1 200px;margin-bottom:0;"><label for="fp-vault-pass">Vault Passphrase</label><input id="fp-vault-pass" type="password" autocomplete="current-password" placeholder="Enter passphrase"></div>');
-      html.push('<button type="button" id="fp-vault-unlock-btn" class="btn">Unlock Vault</button>');
-      html.push('</div>');
-    } else {
-      html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">');
-      html.push('<span class="hint" style="margin:0;">Vault unlocked for this session · ' + esc(templateCount) + ' encrypted template(s) stored.</span>');
-      html.push('<button type="button" id="fp-vault-lock-btn" class="btn small secondary">Lock Vault</button>');
-      html.push('</div>');
-    }
-    html.push('</div>');
-
-    // Scanner connection config card
-    html.push('<div class="card">');
-    html.push('<h3>Scanner Connection</h3>');
-    html.push('<div class="grid cols-2">');
-    html.push('<div class="field"><label for="fp-scanner-mode">Scanner Mode</label><select id="fp-scanner-mode">');
-    for (var mi = 0; mi < SCANNER_MODES.length; mi++) {
-      var m = SCANNER_MODES[mi];
-      html.push('<option value="' + esc(m.id) + '"' + (scannerMode === m.id ? ' selected' : '') + '>' + esc(m.label) + '</option>');
-    }
-    html.push('</select></div>');
-    html.push('<div class="field"><label for="fp-bridge-url">Bridge URL</label><input id="fp-bridge-url" type="text" value="' + esc(bridgeUrl) + '" placeholder="https://localhost:8443"' + (scannerMode === 'demo-simulator' ? ' disabled' : '') + '></div>');
-    html.push('</div>');
-    if (urlCheck.warning) {
-      html.push('<p class="hint" style="color:#9A5F04;margin-bottom:8px;">' + esc(urlCheck.warning) + '</p>');
-    } else if (!urlCheck.ok && scannerMode !== 'demo-simulator') {
-      html.push('<p class="hint" style="color:var(--coral);margin-bottom:8px;">' + esc(urlCheck.error) + '</p>');
-    }
-    html.push('<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">');
-    html.push('<button type="button" id="fp-test-conn-btn" class="btn small secondary">Test Connection</button>');
-    if (ui.fpConnStatus) {
-      html.push('<span class="pill ' + (ui.fpConnOk ? 'present' : 'absent') + '">' + esc(ui.fpConnStatus) + '</span>');
-    }
-    html.push('</div>');
-    html.push('</div>');
-
-    // Teacher Start Fingerprint Attendance card (when no active session)
+    // Clean Zero-Setup Start Card (plug in USB scanner → pick class → tap Start)
     if (!snap || !snap.active) {
+      var statusPillClass = scannerMode === 'demo-simulator'
+        ? 'leave'
+        : (ui.fpConnOk ? 'present' : 'unmarked');
+      var statusPillText = scannerMode === 'demo-simulator'
+        ? 'Demo Test Mode'
+        : (ui.fpConnOk
+          ? ('🟢 ' + (ui.fpConnStatus || 'Scanner ready'))
+          : (ui.fpAutoProbing ? 'Checking scanner…' : '🔌 Plug in scanner'));
+
       html.push('<div class="card">');
-      html.push('<h2>Start Fingerprint Attendance</h2>');
-      html.push('<div class="grid cols-3">');
+      html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">');
+      html.push('<h2 style="margin:0;">🖐 Fingerprint Attendance</h2>');
+      html.push('<span id="fp-conn-pill" class="pill ' + statusPillClass + '">' + esc(statusPillText) + '</span>');
+      html.push('</div>');
+      html.push('<p class="hint" style="margin-bottom:12px;">'
+        + (scannerMode === 'demo-simulator'
+          ? 'Demo Test Mode is active — no real scanner hardware is used.'
+          : 'Plug in your USB fingerprint scanner, select the class below, and start.')
+        + '</p>');
+
+      html.push('<div class="grid cols-2">');
       html.push('<div class="field"><label for="fp-cls">Class</label><select id="fp-cls">');
       for (var ci = 0; ci < classList.length; ci++) {
         var cv = String(classList[ci]);
@@ -2118,22 +2154,75 @@
       html.push('</select></div>');
       html.push('</div>');
 
-      if (caps && caps.platformAuth) {
-        html.push('<label class="checkbox-row" style="margin:6px 0 12px;cursor:pointer;">');
-        html.push('<input type="checkbox" id="fp-verify-teacher"> <span>Verify teacher with phone fingerprint before starting</span>');
-        html.push('</label>');
+      // Only show passphrase unlock if an admin explicitly created a custom passphrase lock in Advanced Settings
+      if (customVaultLocked) {
+        html.push('<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin:8px 0 12px;">');
+        html.push('<div class="field" style="flex:1 1 200px;margin-bottom:0;"><label for="fp-vault-pass">Custom Vault Passphrase</label><input id="fp-vault-pass" type="password" autocomplete="current-password" placeholder="Enter passphrase"></div>');
+        html.push('<button type="button" id="fp-vault-unlock-btn" class="btn secondary">Unlock</button>');
+        html.push('</div>');
       }
 
-      html.push('<button type="button" id="fp-start-btn" class="btn full"' + (!unlocked ? ' disabled' : '') + '>Start Fingerprint Attendance</button>');
-      if (!unlocked) {
-        html.push('<p class="hint" style="margin-top:6px;">Unlock the template vault first to load this class/section safely into memory.</p>');
-      }
+      html.push('<div class="hint" style="margin-bottom:10px;">Students in group: <strong>' + esc(studentsInGroup.length) + '</strong> · Registered fingerprints: <strong>' + esc(templateCount) + '</strong></div>');
+      html.push('<button type="button" id="fp-start-btn" class="btn full"' + (customVaultLocked ? ' disabled' : '') + '>Start Fingerprint Attendance</button>');
       html.push('</div>');
     }
 
-    // Audit log preview (latest 15 events)
-    html.push('<div class="card">');
-    html.push('<h3>Biometric Audit Log (Latest 15)</h3>');
+    // Collapsed Advanced Settings (hidden by default so normal users never see setup clutter)
+    html.push('<details class="card" style="padding:12px 16px;">');
+    html.push('<summary style="cursor:pointer;font-weight:700;font-size:0.84rem;color:var(--ink-soft);">⚙️ Advanced settings (scanner &amp; audit log)</summary>');
+    html.push('<div style="margin-top:12px;">');
+
+    html.push('<h3 style="margin-bottom:8px;">Scanner Connection</h3>');
+    html.push('<div class="grid cols-2">');
+    html.push('<div class="field"><label for="fp-scanner-mode">Scanner Mode</label><select id="fp-scanner-mode">');
+    for (var mi = 0; mi < SCANNER_MODES.length; mi++) {
+      var m = SCANNER_MODES[mi];
+      html.push('<option value="' + esc(m.id) + '"' + (scannerMode === m.id ? ' selected' : '') + '>' + esc(m.label) + '</option>');
+    }
+    html.push('</select></div>');
+    html.push('<div class="field"><label for="fp-bridge-url">Bridge URL</label><input id="fp-bridge-url" type="text" value="' + esc(bridgeUrl) + '" placeholder="https://localhost:8443"' + (scannerMode === 'demo-simulator' ? ' disabled' : '') + '></div>');
+    html.push('</div>');
+    if (urlCheck.warning) {
+      html.push('<p class="hint" style="color:#9A5F04;margin-bottom:8px;">' + esc(urlCheck.warning) + '</p>');
+    } else if (!urlCheck.ok && scannerMode !== 'demo-simulator') {
+      html.push('<p class="hint" style="color:var(--coral);margin-bottom:8px;">' + esc(urlCheck.error) + '</p>');
+    }
+    html.push('<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;">');
+    html.push('<button type="button" id="fp-test-conn-btn" class="btn small secondary">Test Connection</button>');
+    if (ui.fpConnStatus) {
+      html.push('<span class="pill ' + (ui.fpConnOk ? 'present' : 'absent') + '">' + esc(ui.fpConnStatus) + '</span>');
+    }
+    html.push('</div>');
+
+    if (caps && caps.platformAuth) {
+      html.push('<label class="checkbox-row" style="margin:4px 0 14px;cursor:pointer;">');
+      html.push('<input type="checkbox" id="fp-verify-teacher"> <span>Optional: verify teacher with phone fingerprint before starting</span>');
+      html.push('</label>');
+    }
+
+    html.push('<div style="border-top:1px solid var(--line);padding-top:12px;margin-bottom:14px;">');
+    html.push('<h3 style="margin-bottom:6px;">Security &amp; Protection</h3>');
+    if (customVault) {
+      if (unlocked) {
+        html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">');
+        html.push('<span class="hint" style="margin:0;">Custom passphrase lock active · ' + esc(templateCount) + ' encrypted template(s).</span>');
+        html.push('<button type="button" id="fp-vault-lock-btn" class="btn small secondary">Lock</button>');
+        html.push('</div>');
+      } else {
+        html.push('<p class="hint" style="margin:0;">Custom passphrase lock enabled. Unlock above to start scanning.</p>');
+      }
+    } else {
+      html.push('<p class="hint" style="margin-bottom:8px;">Automatic protection is enabled (zero setup). Raw fingerprint images are never saved. ' + esc(templateCount) + ' encrypted template(s) stored.</p>');
+      html.push('<div class="grid cols-2">');
+      html.push('<div class="field"><label for="fp-vault-pass">Optional Custom Passphrase</label><input id="fp-vault-pass" type="password" autocomplete="new-password" placeholder="Leave blank for auto"></div>');
+      html.push('<div class="field"><label for="fp-vault-pass2">Confirm Passphrase</label><input id="fp-vault-pass2" type="password" autocomplete="new-password" placeholder="Repeat passphrase"></div>');
+      html.push('</div>');
+      html.push('<button type="button" id="fp-vault-init-btn" class="btn small secondary">Enable Custom Passphrase Lock</button>');
+    }
+    html.push('</div>');
+
+    html.push('<div style="border-top:1px solid var(--line);padding-top:12px;">');
+    html.push('<h3 style="margin-bottom:8px;">Biometric Audit Log (Latest 15)</h3>');
     if (auditList.length === 0) {
       html.push('<div class="hint">No biometric events recorded yet.</div>');
     } else {
@@ -2152,6 +2241,8 @@
     }
     html.push('</div>');
 
+    html.push('</div></details>');
+
     return html.join('');
   }
 
@@ -2161,6 +2252,8 @@
     var student = o.student && typeof o.student === 'object' ? o.student : {};
     var templates = Array.isArray(o.templates) ? o.templates : [];
     var unlocked = !!o.unlocked;
+    var customVault = !!o.customVault;
+    var customVaultLocked = customVault && !unlocked;
     var isCoaching = !!o.isCoaching;
 
     var html = [];
@@ -2207,9 +2300,9 @@
     html.push('<label class="checkbox-row" style="margin:4px 0 10px;cursor:pointer;">');
     html.push('<input type="checkbox" id="fp-enroll-consent"> <span>Parental / guardian consent obtained for encrypted template storage</span>');
     html.push('</label>');
-    html.push('<button type="button" id="fp-enroll-btn" class="btn small full" data-fp-enroll-student="' + esc(student.id || '') + '"' + (!unlocked ? ' disabled' : '') + '>Register Fingerprint</button>');
-    if (!unlocked) {
-      html.push('<p class="hint" style="margin-top:5px;">Unlock the Fingerprint Vault first to encrypt and register templates.</p>');
+    html.push('<button type="button" id="fp-enroll-btn" class="btn small full" data-fp-enroll-student="' + esc(student.id || '') + '"' + (customVaultLocked ? ' disabled' : '') + '>Register Fingerprint</button>');
+    if (customVaultLocked) {
+      html.push('<p class="hint" style="margin-top:5px;">Unlock your custom passphrase vault in Attendance → Fingerprint first.</p>');
     }
     html.push('</div>');
     html.push('</div>');
@@ -2232,6 +2325,9 @@
     createKeyFromPassphrase: createKeyFromPassphrase,
     initVault: initVault,
     unlockVault: unlockVault,
+    isCustomPassphraseVault: isCustomPassphraseVault,
+    ensureAutoVault: ensureAutoVault,
+    autoDetectScanner: autoDetectScanner,
     encryptTemplate: encryptTemplate,
     decryptTemplate: decryptTemplate,
     ensureFpState: ensureFpState,
