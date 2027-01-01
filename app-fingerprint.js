@@ -675,8 +675,14 @@
       studentId: studentId
     });
 
-    var id = genId('fpt');
-    var consentBy = p.consentBy ? String(p.consentBy).trim() : 'Parent / Guardian';
+    var replaceId = p.replaceTemplateId ? String(p.replaceTemplateId).trim() : '';
+    var existingRec = (replaceId && hasOwn(state.fpTemplates, replaceId)) ? state.fpTemplates[replaceId] : null;
+    if (existingRec && String(existingRec.studentId) !== studentId) {
+      return { ok: false, error: 'Cannot replace another student\'s fingerprint.' };
+    }
+    var id = existingRec ? existingRec.id : genId('fpt');
+    var prevGroupKey = existingRec ? (existingRec.groupKey || normalizeGroupKey(existingRec.class, existingRec.stream, existingRec.section)) : '';
+    var consentBy = p.consentBy ? String(p.consentBy).trim() : (existingRec && existingRec.consentBy ? existingRec.consentBy : 'Parent / Guardian');
     var actor = p.by ? String(p.by).trim() : consentBy;
 
     var rec = {
@@ -692,10 +698,14 @@
       templateFormat: formatStr,
       consentBy: consentBy,
       consentAt: now,
-      enrolledAt: now,
+      enrolledAt: existingRec && existingRec.enrolledAt ? existingRec.enrolledAt : now,
+      updatedAt: now,
       enc: enc
     };
 
+    if (existingRec && prevGroupKey && prevGroupKey !== groupKey) {
+      removeIdFromBucket(state.fpIndex, prevGroupKey, id);
+    }
     state.fpTemplates[id] = rec;
     if (!Array.isArray(state.fpIndex[groupKey])) {
       state.fpIndex[groupKey] = [];
@@ -706,15 +716,15 @@
 
     addAuditLog(state, {
       at: now,
-      action: 'enroll',
+      action: existingRec ? 'update' : 'enroll',
       studentId: studentId,
       name: rec.name,
       groupKey: groupKey,
       by: actor,
-      detail: 'Enrolled ' + finger + ' (' + formatStr + ') — consent by ' + consentBy
+      detail: (existingRec ? 'Updated ' : 'Enrolled ') + finger + ' (' + formatStr + ') — consent by ' + consentBy
     });
 
-    return { ok: true, id: id, record: sanitizeTemplateMetadata(rec) };
+    return { ok: true, id: id, updated: !!existingRec, record: sanitizeTemplateMetadata(rec) };
   }
 
   function removeIdFromBucket(index, key, templateId) {
@@ -2165,6 +2175,70 @@
       html.push('<div class="hint" style="margin-bottom:10px;">Students in group: <strong>' + esc(studentsInGroup.length) + '</strong> · Registered fingerprints: <strong>' + esc(templateCount) + '</strong></div>');
       html.push('<button type="button" id="fp-start-btn" class="btn full"' + (customVaultLocked ? ' disabled' : '') + '>Start Fingerprint Attendance</button>');
       html.push('</div>');
+
+      // Direct Save / Update Student Fingerprints Card (no need to dig into individual profiles!)
+      var groupKey = normalizeGroupKey(selectedCls, showStream ? selectedStream : '', selectedSection);
+      var groupIds = (state.fpIndex && Array.isArray(state.fpIndex[groupKey])) ? state.fpIndex[groupKey] : [];
+      var byStudent = {};
+      for (var gi = 0; gi < groupIds.length; gi++) {
+        var recItem = state.fpTemplates && state.fpTemplates[groupIds[gi]];
+        if (!recItem || !recItem.studentId) continue;
+        var rSid = String(recItem.studentId);
+        if (!byStudent[rSid]) byStudent[rSid] = [];
+        byStudent[rSid].push(recItem);
+      }
+      var quickFinger = ui.fpQuickFinger || FINGERS[0];
+      var quickConsent = !!ui.fpQuickConsent;
+      var savedCount = studentsInGroup.filter(function (s) { return s && s.id && byStudent[String(s.id)] && byStudent[String(s.id)].length > 0; }).length;
+
+      html.push('<div class="card" id="fp-enroll-card">');
+      html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">');
+      html.push('<h3 style="margin:0;">Save / Update Student Fingerprints</h3>');
+      html.push('<span class="pill ' + (savedCount > 0 ? 'present' : 'unmarked') + '">' + esc(savedCount) + ' / ' + esc(studentsInGroup.length) + ' saved</span>');
+      html.push('</div>');
+      html.push('<p class="hint" style="margin-bottom:8px;">Save each student\'s fingerprint once so the scanner recognizes them during attendance. Tap <strong>Update</strong> anytime to re-scan.</p>');
+      if (scannerMode === 'demo-simulator') {
+        html.push('<div class="info-note" style="margin-bottom:8px;">Demo Test Mode is active — saving creates test entries without physical hardware.</div>');
+      }
+      html.push('<div class="grid cols-2" style="margin-bottom:8px;">');
+      html.push('<div class="field" style="margin-bottom:0;"><label for="fp-quick-finger">Finger</label><select id="fp-quick-finger">');
+      for (var qfi = 0; qfi < FINGERS.length; qfi++) {
+        html.push('<option value="' + esc(FINGERS[qfi]) + '"' + (quickFinger === FINGERS[qfi] ? ' selected' : '') + '>' + esc(FINGERS[qfi]) + '</option>');
+      }
+      html.push('</select></div>');
+      html.push('<div class="field" style="margin-bottom:0;display:flex;align-items:flex-end;"><label class="checkbox-row" style="margin:0;cursor:pointer;padding:8px 0;"><input type="checkbox" id="fp-quick-consent"' + (quickConsent ? ' checked' : '') + '> <span>Guardian consent obtained</span></label></div>');
+      html.push('</div>');
+
+      if (!studentsInGroup.length) {
+        html.push('<div class="hint">No students in this class/section yet.</div>');
+      } else {
+        html.push('<div style="display:flex;flex-direction:column;gap:6px;max-height:320px;overflow-y:auto;">');
+        for (var sti2 = 0; sti2 < studentsInGroup.length; sti2++) {
+          var stuObj = studentsInGroup[sti2];
+          if (!stuObj || !stuObj.id) continue;
+          var listForStu = byStudent[String(stuObj.id)] || [];
+          var firstTpl = listForStu[0] || null;
+          html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;background:var(--paper);border-radius:10px;border:1px solid var(--line);">');
+          html.push('<div style="min-width:140px;flex:1;">');
+          html.push('<div style="font-size:0.86rem;font-weight:700;">' + esc(stuObj.name || '') + (isCoaching || stuObj.rollNo === '' || stuObj.rollNo === undefined ? '' : ' <span class="hint" style="font-weight:400;">· Roll ' + esc(stuObj.rollNo) + '</span>') + '</div>');
+          if (firstTpl) {
+            html.push('<div style="margin-top:2px;"><span class="pill present" style="font-size:0.68rem;">✅ ' + esc(firstTpl.finger || 'Saved') + '</span>' + (listForStu.length > 1 ? ' <span class="hint">+' + (listForStu.length - 1) + ' more</span>' : '') + '</div>');
+          } else {
+            html.push('<div style="margin-top:2px;"><span class="pill unmarked" style="font-size:0.68rem;">Not saved</span></div>');
+          }
+          html.push('</div>');
+          html.push('<div style="display:flex;gap:6px;flex-wrap:wrap;">');
+          if (firstTpl) {
+            html.push('<button type="button" class="btn small secondary" data-fp-quick-update="' + esc(stuObj.id) + '" data-fp-tid="' + esc(firstTpl.id) + '" data-fp-finger="' + esc(firstTpl.finger || quickFinger) + '"' + (customVaultLocked ? ' disabled' : '') + '>Update</button>');
+            html.push('<button type="button" class="btn small danger" data-fp-del="' + esc(firstTpl.id) + '">Remove</button>');
+          } else {
+            html.push('<button type="button" class="btn small teal" data-fp-quick-save="' + esc(stuObj.id) + '"' + (customVaultLocked ? ' disabled' : '') + '>Save Fingerprint</button>');
+          }
+          html.push('</div></div>');
+        }
+        html.push('</div>');
+      }
+      html.push('</div>');
     }
 
     // Collapsed Advanced Settings (hidden by default so normal users never see setup clutter)
@@ -2259,8 +2333,8 @@
     var html = [];
     html.push('<div class="card" style="margin-top:12px;">');
     html.push('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">');
-    html.push('<h3 style="margin:0;">Fingerprint Templates</h3>');
-    html.push('<span class="pill ' + (templates.length > 0 ? 'present' : 'unmarked') + '">' + esc(templates.length) + ' registered</span>');
+    html.push('<h3 style="margin:0;">Fingerprint Biometrics</h3>');
+    html.push('<span class="pill ' + (templates.length > 0 ? 'present' : 'unmarked') + '">' + esc(templates.length) + ' saved</span>');
     html.push('</div>');
 
     if (student.name) {
@@ -2270,7 +2344,7 @@
     }
 
     if (templates.length === 0) {
-      html.push('<p class="hint" style="margin-bottom:10px;">No fingerprint registered for this student.</p>');
+      html.push('<p class="hint" style="margin-bottom:10px;">No fingerprint saved for this student yet.</p>');
     } else {
       html.push('<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">');
       for (var i = 0; i < templates.length; i++) {
@@ -2279,10 +2353,13 @@
         html.push('<div style="font-size:0.83rem;">');
         html.push('<strong>' + esc(t.finger || 'Finger') + '</strong> <span class="hint">(' + esc(t.templateFormat || 'ISO') + ')</span>');
         html.push('<div style="margin-top:2px;"><span class="pill present" style="font-size:0.68rem;">Consent: ' + esc(t.consentBy || 'Guardian') + '</span>'
-          + (t.enrolledAt ? ' <span class="hint">' + esc(formatShortDate(t.enrolledAt)) + '</span>' : '')
+          + (t.updatedAt ? ' <span class="hint">Updated ' + esc(formatShortDate(t.updatedAt)) + '</span>' : (t.enrolledAt ? ' <span class="hint">' + esc(formatShortDate(t.enrolledAt)) + '</span>' : ''))
           + '</div>');
         html.push('</div>');
+        html.push('<div style="display:flex;gap:6px;">');
+        html.push('<button type="button" class="btn small secondary" data-fp-update="' + esc(t.id) + '" data-fp-update-student="' + esc(student.id || '') + '" data-fp-update-finger="' + esc(t.finger || FINGERS[0]) + '"' + (customVaultLocked ? ' disabled' : '') + '>Update</button>');
         html.push('<button type="button" class="btn small danger" data-fp-del="' + esc(t.id) + '">Remove</button>');
+        html.push('</div>');
         html.push('</div>');
       }
       html.push('</div>');
@@ -2300,7 +2377,7 @@
     html.push('<label class="checkbox-row" style="margin:4px 0 10px;cursor:pointer;">');
     html.push('<input type="checkbox" id="fp-enroll-consent"> <span>Parental / guardian consent obtained for encrypted template storage</span>');
     html.push('</label>');
-    html.push('<button type="button" id="fp-enroll-btn" class="btn small full" data-fp-enroll-student="' + esc(student.id || '') + '"' + (customVaultLocked ? ' disabled' : '') + '>Register Fingerprint</button>');
+    html.push('<button type="button" id="fp-enroll-btn" class="btn small full" data-fp-enroll-student="' + esc(student.id || '') + '"' + (customVaultLocked ? ' disabled' : '') + '>Save Fingerprint</button>');
     if (customVaultLocked) {
       html.push('<p class="hint" style="margin-top:5px;">Unlock your custom passphrase vault in Attendance → Fingerprint first.</p>');
     }

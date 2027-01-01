@@ -582,7 +582,7 @@
         continue;
       }
 
-      if (key === 'notices' || key === 'exams' || key === 'homework') {
+      if (key === 'notices' || key === 'exams' || key === 'homework' || key === 'examCopies') {
         changedTopKeys.push(key);
         noticeOrExamOrHolidayChanged = true;
         if (nVal === undefined) {
@@ -602,7 +602,10 @@
             var ni = nList.map[ik];
             if (valuesEqual(pi, ni)) continue;
             anyItemDiff = true;
-            if (key === 'homework') {
+            if (key === 'examCopies') {
+              if (pi && pi.studentId != null && pi.studentId !== '') addStudent(pi.studentId);
+              if (ni && ni.studentId != null && ni.studentId !== '') addStudent(ni.studentId);
+            } else if (key === 'homework') {
               if (pi !== undefined) recordTargetsForHomework(pi, addClass, addStudent, markAllClasses);
               if (ni !== undefined) recordTargetsForHomework(ni, addClass, addStudent, markAllClasses);
             } else {

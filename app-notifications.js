@@ -33,7 +33,7 @@
     { days: 90, label: '3 months (90 days)' }
   ];
 
-  var VALID_TYPES = { fee: true, attendance: true, result: true, notice: true };
+  var VALID_TYPES = { fee: true, attendance: true, result: true, notice: true, copy: true };
   var VALID_AUDIENCES = { student: true, teacher: true, both: true };
   var VALID_SCOPES = { all: true, single: true, classes: true };
   var SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -42,7 +42,8 @@
     fee: { icon: '💳', label: 'Fee', bg: '#EEECFF', fg: '#4238C4' },
     attendance: { icon: '📋', label: 'Attendance', bg: '#FFF1D6', fg: '#B87206' },
     result: { icon: '📝', label: 'Result', bg: '#DCF7E9', fg: '#158C55' },
-    notice: { icon: '📢', label: 'Notice', bg: '#FFE8EE', fg: '#C93A52' }
+    notice: { icon: '📢', label: 'Notice', bg: '#FFE8EE', fg: '#C93A52' },
+    copy: { icon: '📄', label: 'Exam Copy', bg: '#E3F6FF', fg: '#0A6E9A' }
   };
 
   function defaultEsc(s) {
@@ -371,14 +372,14 @@
     for (var i = 0; i < list.length; i++) {
       var n = list[i];
       if (!n || typeof n !== 'object') continue;
-      if (isCoaching && n.type === 'result') continue;
+      if (isCoaching && (n.type === 'result' || n.type === 'copy')) continue;
 
       if (user.role === 'admin') {
         out.push(n);
       } else if (user.role === 'teacher') {
         if (n.type === 'notice') {
           out.push(n);
-        } else if (n.type === 'fee' || n.type === 'attendance' || n.type === 'result') {
+        } else if (n.type === 'fee' || n.type === 'attendance' || n.type === 'result' || n.type === 'copy') {
           if (matchesAssignment(n, user.assignments)) {
             out.push(n);
           }
@@ -434,7 +435,7 @@
       var n = list[i];
       if (!n || typeof n !== 'object') continue;
       if (n.audience === 'teacher') continue;
-      if (isCoaching && n.type === 'result') continue;
+      if (isCoaching && (n.type === 'result' || n.type === 'copy')) continue;
 
       if (n.type === 'notice') {
         if (portalPreScoped) {
@@ -442,7 +443,7 @@
         } else if (noticeNotifVisibleToStudent(n, studentObj, noticesById)) {
           out.push(n);
         }
-      } else if (n.type === 'fee' || n.type === 'attendance' || n.type === 'result') {
+      } else if (n.type === 'fee' || n.type === 'attendance' || n.type === 'result' || n.type === 'copy') {
         var nHasSid = n.studentId !== undefined && n.studentId !== null && String(n.studentId).trim() !== '';
         if (hasStudentId && nHasSid && String(n.studentId).trim() === sid) {
           out.push(n);
@@ -611,7 +612,7 @@
       { key: 'fee', label: 'Fees' },
       { key: 'attendance', label: 'Attendance' }
     ];
-    if (!isCoaching) tabs.push({ key: 'result', label: 'Results' });
+    if (!isCoaching) { tabs.push({ key: 'result', label: 'Results' }); tabs.push({ key: 'copy', label: 'Copies' }); }
     tabs.push({ key: 'notice', label: 'Notices' });
 
     var activeFilter = (typeof o.filter === 'string' && o.filter) ? o.filter : 'all';

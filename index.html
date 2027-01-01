@@ -306,6 +306,7 @@
 <script src="./app-pdfs.js"></script>
 <script src="./app-fingerprint.js"></script>
 <script src="./app-qr-attendance.js"></script>
+<script src="./app-exam-copies.js"></script>
 
 <script>
 window.addEventListener('error', function(e){
@@ -595,6 +596,7 @@ function applyRemoteState(data){
   if(!state.users) state.users = [];
   if(!state.institute) state.institute = { name:'', address:'', phone:'', principal:'', logo:'' };
   if(!Array.isArray(state.notifications)) state.notifications = [];
+  if(!Array.isArray(state.examCopies)) state.examCopies = [];
   if(!state.examRemarks || typeof state.examRemarks !== 'object') state.examRemarks = {};
   state.users.forEach(u=>{
     if(u.role==='teacher' && !u.assignments){
@@ -714,6 +716,7 @@ async function logout(){
   if(typeof _fpMgr !== 'undefined' && _fpMgr){ try{ _fpMgr.closeSession('manual'); }catch(e){} }
   if(typeof _qrMgr !== 'undefined' && _qrMgr){ try{ _qrMgr.closeSession('manual'); }catch(e){} }
   if(typeof _qrCam !== 'undefined' && _qrCam){ try{ _qrCam.stop(); }catch(e){} }
+  if(typeof _ecCam !== 'undefined' && _ecCam){ try{ _ecCam.stop(); }catch(e){} }
   if(typeof _fpCryptoKey !== 'undefined') _fpCryptoKey = null;
   if(syncCtrl) await syncCtrl.flushSave(true).catch(()=>{});
   try{
@@ -3142,9 +3145,11 @@ let portalData = s => {
     base.exams = state.exams || [];
     base.marks = Object.fromEntries((state.exams||[]).map(e=>[e.id, (state.marks[e.id]||{})[s.id]||null]));
     base.examRemarks = Object.fromEntries((state.exams||[]).map(e=>[e.id, ((state.examRemarks||{})[e.id]||{})[s.id]||'']));
+    base.examCopies = window.RBExamCopies ? RBExamCopies.copiesForStudent(state.examCopies||[], s.id) : [];
   } else {
     base.exams = [];
     base.marks = {};
+    base.examCopies = [];
   }
   return base;
 };
@@ -3160,7 +3165,7 @@ async function publish(diff){
       const clsSet = Array.isArray(diff.touchedClasses) ? new Set(diff.touchedClasses.map(String)) : null;
       if(changedSet.size || (clsSet && clsSet.size)){
         targets = state.students.filter(s => changedSet.has(s.id) || (clsSet && clsSet.has(String(s.class))));
-      } else if((diff.changedTopKeys||[]).every(k=>['waSettings','auto','feeReceipts','coachingClassFees','coachingClasses','coachingSubjects','sent','users'].includes(k))){
+      } else if((diff.changedTopKeys||[]).every(k=>['waSettings','auto','feeReceipts','coachingClassFees','coachingClasses','coachingSubjects','sent','users','fpMeta','fpTemplates','fpIndex','fpAudit'].includes(k))){
         return;
       }
     }
@@ -3289,7 +3294,8 @@ function renderPortal(){
   const pNotifKey = (p.schoolId||'') + '_' + ((ui.currentUser && ui.currentUser.id) || p.student.id || 'preview');
   const pUnread = window.RBNotif ? RBNotif.unreadCount(pNotifs, pNotifKey) : 0;
   const pMarksView = () => {
-    if(!p.exams || !p.exams.length) return '<div class="card"><div class="hint">No exams yet</div></div>';
+    const copiesHtml = (!pCoaching && window.RBExamCopies) ? RBExamCopies.renderStudentExamCopiesHtml({ copies: p.examCopies||[], esc }) : '';
+    if(!p.exams || !p.exams.length) return copiesHtml + '<div class="card"><div class="hint">No exams yet</div></div>';
     const selEx = p.exams.find(e=>e.id===ui.portalExam) || p.exams[p.exams.length-1];
     let rcHtml = '';
     if(window.RBPdfs && selEx && p.marks && p.marks[selEx.id]){
@@ -3298,7 +3304,7 @@ function renderPortal(){
       const rcData = RBPdfs.buildReportCardData(stuObj, selEx, [stuObj], fakeState);
       rcHtml = `<div style="margin-bottom:10px;"><label style="font-size:.82rem;font-weight:700;color:var(--ink-soft);">Select exam report card</label><select id="p-exam-pick">${p.exams.map(e=>`<option value="${esc(e.id)}" ${e.id===selEx.id?'selected':''}>${esc(e.name)}</option>`).join('')}</select></div>` + RBPdfs.renderReportCardHtml(rcData, stuObj, { name: p.school }, { isCoaching: false });
     }
-    return rcHtml + marksCards(p.exams, id=>p.marks[id]);
+    return copiesHtml + rcHtml + marksCards(p.exams, id=>p.marks[id]);
   };
   const views = {
     home: () => `<div class="heroes">${hero('Attendance', pct, '#0EAE9E')}${hero('Fees pending', money(due), '#5B4FE9')}</div>` + (activeNotices.slice().reverse().map(x=>noticeCard(x)).join('') || '<div class="card"><div class="hint">No notices yet</div></div>'),
@@ -3316,6 +3322,7 @@ function renderPortal(){
   document.getElementById('p-out').onclick = () => { if(!ui.preview) return logout(); ui.preview = null; ui.tab = ui.back; render(); };
   const pExPick = document.getElementById('p-exam-pick');
   if(pExPick) pExPick.onchange = e=>{ ui.portalExam = e.target.value; render(); };
+  app.querySelectorAll('[data-ec-file]').forEach(b=>b.onclick = ()=>openPdf(b.dataset.ecFile, b.dataset.ecFname || 'exam-copy.pdf'));
   app.querySelectorAll('[data-dl-report-card]').forEach(b=>b.onclick = async ()=>{
     if(!window.RBPdfs) return;
     const selEx = (p.exams||[]).find(e=>e.id===b.dataset.dlReportCard);
@@ -3339,9 +3346,29 @@ function examContext(){
   return { ex, groups, grp, list, st, subs };
 }
 function renderExams(){
+  const hasCopies = !!window.RBExamCopies && !isCoaching();
+  const modeBar = hasCopies ? `<div class="types" style="grid-template-columns:1fr 1fr;margin-bottom:12px;">
+    <button type="button" data-exam-view="marks" class="${(ui.examView||'marks')==='marks'?'on':''}">📝 Enter Marks</button>
+    <button type="button" data-exam-view="copies" class="${ui.examView==='copies'?'on':''}">📄 Exam Copies</button>
+  </div>` : '';
+  if(hasCopies && ui.examView === 'copies'){
+    const pool = scopedPool();
+    const groups = [...new Set(sortStudents(pool).map(groupLabel))];
+    const selGrp = groups.includes(ui.ecGroup) ? ui.ecGroup : (groups[0] || '');
+    ui.ecGroup = selGrp;
+    const stuList = pool.filter(x=>groupLabel(x)===selGrp).sort((a,b)=>(+a.rollNo||0)-(+b.rollNo||0));
+    const scopedIds = isAdmin() ? null : new Set(pool.map(x=>String(x.id)));
+    const copies = RBExamCopies.copiesForStaff(state.examCopies||[], scopedIds);
+    return modeBar + RBExamCopies.renderTeacherExamCopiesHtml({
+      groups, selectedGroup: selGrp, students: stuList, selectedStudentId: ui.ecStudentId||'',
+      title: ui.ecTitle||'', subject: ui.ecSubject||'', scanMode: ui.ecScanMode||'magic',
+      pages: (typeof _ecPages !== 'undefined' ? _ecPages : []), copies, uploading: !!ui.ecUploading,
+      isCoaching: isCoaching(), esc
+    });
+  }
   const { ex, groups, grp, list, st, subs } = examContext();
   const add = isAdmin() ? `<div class="card"><h2>New exam</h2>${box('exName','placeholder="Exam name, e.g. Half Yearly"')}${box('exMax','type="number" placeholder="Full marks per subject"','100')}${box('exDate','type="date"')}<button class="btn full" id="ex-add">Add exam</button></div>` : '';
-  if(!ex) return add || '<div class="card">No exams yet. Ask your admin to create one.</div>';
+  if(!ex) return modeBar + (add || '<div class="card">No exams yet. Ask your admin to create one.</div>');
   const opts = (arr, cur) => arr.map(([v,l])=>`<option value="${esc(v)}" ${v===cur?'selected':''}>${esc(l)}</option>`).join('');
   const panel = () => {
     const saved = (state.marks[ex.id]||{})[st.id]||{};
@@ -3367,7 +3394,7 @@ function renderExams(){
     const pillCls = !m ? 'leave' : (c && c.pc >= 35 ? 'present' : 'absent');
     return `<div class="ins" data-open="${x.id}"><span><b>Roll ${esc(x.rollNo||'—')}</b> · ${esc(x.name)}</span><span class="pill ${pillCls}">${pillLbl}</span></div>${x===st ? panel() : ''}`;
   }).join('');
-  return `<div class="card"><h2>Enter marks</h2>
+  return `${modeBar}<div class="card"><h2>Enter marks</h2>
     <label>1. Exam</label><select id="ex-pick">${opts(state.exams.map(e=>[e.id, e.name]), ex.id)}</select>
     <label>2. Class</label><select id="ex-group">${opts(groups.map(g=>[g,g]), grp)}</select>
     <button type="button" class="btn teal full" id="ex-notify-class" style="margin-bottom:10px;">🔔 Announce Results &amp; Notify Class</button>
@@ -5367,6 +5394,9 @@ render = () => {
   }
   if(window.RBQrAtt && typeof bindQrAttEvents === 'function') bindQrAttEvents(app);
 
+  // Wire Scanned Exam Copies (School, College, Institute only — matches Results mode rule)
+  if(!isCoaching() && window.RBExamCopies && typeof bindExamCopiesEvents === 'function') bindExamCopiesEvents(app);
+
   if(!isCoaching()) return;
 
   // Direct WA receipt button on Fees tab rows (Coaching mode only)
@@ -6108,21 +6138,15 @@ function bindFingerprintEvents(app){
     render();
   });
 
-  // Student Profile Fingerprint Registration & Removal (auto-unlocks & auto-detects scanner!)
-  const enrollBtn = document.getElementById('fp-enroll-btn');
-  if(enrollBtn) enrollBtn.onclick = async ()=>{
-    const sid = enrollBtn.dataset.fpEnrollStudent;
-    const stu = state.students.find(x=>x.id===sid);
+  // Shared Save / Update Student Fingerprint helper (auto-unlocks & auto-detects scanner!)
+  async function _fpSaveOrUpdate({ stu, finger, consentGiven, consentBy, replaceTemplateId, btn, defaultLabel }){
     if(!stu) return;
-    const finger = (document.getElementById('fp-enroll-finger')||{}).value || 'Right Index';
-    const consentGiven = !!((document.getElementById('fp-enroll-consent')||{}).checked);
-    const consentBy = ((document.getElementById('fp-enroll-consent-by')||{}).value || stu.guardianName || '').trim();
-    if(!consentGiven) return showToast('Parental / guardian consent is required before registering a fingerprint.');
-    enrollBtn.disabled = true; enrollBtn.textContent = 'Scanning finger…';
+    if(!consentGiven) return showToast('Tick "Guardian consent obtained" before saving a fingerprint.');
+    if(btn){ btn.disabled = true; btn.textContent = 'Scanning…'; }
     try{
       const vaultRes = await _fpEnsureAutoVault();
       if(!vaultRes || !vaultRes.ok){
-        return showToast(vaultRes && vaultRes.needsPassphrase ? 'Unlock your custom passphrase vault in Attendance → Fingerprint first.' : ((vaultRes && vaultRes.error) || 'Could not start fingerprint registration'));
+        return showToast(vaultRes && vaultRes.needsPassphrase ? 'Unlock your custom passphrase vault in Attendance → Fingerprint first.' : ((vaultRes && vaultRes.error) || 'Could not start fingerprint save'));
       }
       let cfg = _fpAdapterConfig();
       if(cfg.mode !== 'demo-simulator'){
@@ -6131,28 +6155,64 @@ function bindFingerprintEvents(app){
         cfg = { mode: found.mode, bridgeUrl: found.bridgeUrl };
       }
       const adapter = RBFingerprint.createScannerAdapter(cfg);
-      let cap;
-      if(adapter.isSimulator){
-        cap = { ok:true, template:'SIM::' + stu.id, format:'SIM' };
-      } else {
-        cap = await adapter.capture();
-      }
+      const cap = adapter.isSimulator
+        ? { ok:true, template:'SIM::' + stu.id, format:'SIM' }
+        : await adapter.capture();
       if(!cap || !cap.ok) return showToast((cap && cap.error === 'disconnected') ? RBFingerprint.MESSAGES.disconnected : RBFingerprint.MESSAGES.invalid);
       const res = await RBFingerprint.enrollTemplate({
         state, cryptoKey: _fpCryptoKey, student: stu, finger,
         templateData: cap.template, templateFormat: cap.format || 'ISO',
-        consentGiven, consentBy: consentBy || 'Guardian'
+        consentGiven: true, consentBy: consentBy || stu.guardianName || 'Guardian',
+        replaceTemplateId: replaceTemplateId || '',
+        by: ui.currentUser ? ui.currentUser.username : ''
       });
-      if(!res || !res.ok) return showToast((res && res.error) || 'Could not register fingerprint');
+      if(!res || !res.ok) return showToast((res && res.error) || 'Could not save fingerprint');
       await saveState(false, { immediate: true });
-      showToast(`Fingerprint registered for ${stu.name} (${finger}) ✓`);
+      showToast(res.updated ? `Fingerprint updated for ${stu.name} (${finger}) ✓` : `Fingerprint saved for ${stu.name} (${finger}) ✓`);
       render();
     }catch(e){
       showToast(RBFingerprint.MESSAGES.disconnected);
     } finally {
-      enrollBtn.disabled = false; enrollBtn.textContent = 'Register Fingerprint';
+      if(btn){ btn.disabled = false; btn.textContent = defaultLabel || 'Save Fingerprint'; }
     }
+  }
+
+  // Quick Save / Update controls on Attendance -> Fingerprint
+  on('fp-quick-finger', 'onchange', e=>{ ui.fpQuickFinger = e.target.value; });
+  on('fp-quick-consent', 'onchange', e=>{ ui.fpQuickConsent = !!e.target.checked; });
+  app.querySelectorAll('[data-fp-quick-save]').forEach(b=>b.onclick = ()=>{
+    const stu = state.students.find(x=>x.id===b.dataset.fpQuickSave);
+    const finger = (document.getElementById('fp-quick-finger')||{}).value || ui.fpQuickFinger || RBFingerprint.FINGERS[0];
+    const consentGiven = !!((document.getElementById('fp-quick-consent')||{}).checked || ui.fpQuickConsent);
+    _fpSaveOrUpdate({ stu, finger, consentGiven, consentBy: (stu && stu.guardianName) || 'Guardian', btn: b, defaultLabel: 'Save Fingerprint' });
+  });
+  app.querySelectorAll('[data-fp-quick-update]').forEach(b=>b.onclick = ()=>{
+    const stu = state.students.find(x=>x.id===b.dataset.fpQuickUpdate);
+    const tid = b.dataset.fpTid || '';
+    const existing = state.fpTemplates && state.fpTemplates[tid];
+    const finger = b.dataset.fpFinger || (document.getElementById('fp-quick-finger')||{}).value || RBFingerprint.FINGERS[0];
+    const consentGiven = !!(existing || (document.getElementById('fp-quick-consent')||{}).checked || ui.fpQuickConsent);
+    _fpSaveOrUpdate({ stu, finger, consentGiven, consentBy: (existing && existing.consentBy) || (stu && stu.guardianName) || 'Guardian', replaceTemplateId: tid, btn: b, defaultLabel: 'Update' });
+  });
+
+  // Student Profile Fingerprint Save, Update & Remove
+  const enrollBtn = document.getElementById('fp-enroll-btn');
+  if(enrollBtn) enrollBtn.onclick = ()=>{
+    const stu = state.students.find(x=>x.id===enrollBtn.dataset.fpEnrollStudent);
+    const finger = (document.getElementById('fp-enroll-finger')||{}).value || 'Right Index';
+    const consentGiven = !!((document.getElementById('fp-enroll-consent')||{}).checked);
+    const consentBy = ((document.getElementById('fp-enroll-consent-by')||{}).value || (stu && stu.guardianName) || '').trim();
+    _fpSaveOrUpdate({ stu, finger, consentGiven, consentBy, btn: enrollBtn, defaultLabel: 'Save Fingerprint' });
   };
+  app.querySelectorAll('[data-fp-update]').forEach(b=>b.onclick = ()=>{
+    const tid = b.dataset.fpUpdate;
+    const stu = state.students.find(x=>x.id===b.dataset.fpUpdateStudent);
+    const existing = state.fpTemplates && state.fpTemplates[tid];
+    const finger = (document.getElementById('fp-enroll-finger')||{}).value || b.dataset.fpUpdateFinger || 'Right Index';
+    const consentGiven = !!(existing || (document.getElementById('fp-enroll-consent')||{}).checked);
+    const consentBy = ((document.getElementById('fp-enroll-consent-by')||{}).value || (existing && existing.consentBy) || (stu && stu.guardianName) || 'Guardian').trim();
+    _fpSaveOrUpdate({ stu, finger, consentGiven, consentBy, replaceTemplateId: tid, btn: b, defaultLabel: 'Update' });
+  });
   app.querySelectorAll('[data-fp-del]').forEach(b=>b.onclick = async ()=>{
     if(!confirm('Delete this registered fingerprint template?')) return;
     RBFingerprint.deleteTemplate(state, b.dataset.fpDel, ui.currentUser ? ui.currentUser.username : '');
@@ -6445,6 +6505,206 @@ function bindQrAttEvents(app){
   if(ui.tab === 'attendance' && ui.attView === 'qr' && _qrMgr && _qrMgr.isActive()){
     _qrStartCam();
   }
+}
+
+// ---------- Exam Copy Auto-Scanner & Private Student PDF Wiring (School, College, Institute only) ----------
+let _ecPages = [];
+let _ecCam = null;
+
+function bindExamCopiesEvents(app){
+  const on = (id, ev, fn) => { const e = document.getElementById(id); if(e) e[ev] = fn; };
+  app.querySelectorAll('[data-exam-view]').forEach(b=>b.onclick = ()=>{
+    ui.examView = b.dataset.examView;
+    render();
+  });
+  app.querySelectorAll('[data-ec-file]').forEach(b=>b.onclick = ()=>openPdf(b.dataset.ecFile, b.dataset.ecFname || 'exam-copy.pdf'));
+  if(ui.tab !== 'exams' || ui.examView !== 'copies'){
+    if(_ecCam){ try{ _ecCam.stop(); }catch(e){} _ecCam = null; }
+    return;
+  }
+
+  on('ec-group', 'onchange', e=>{ ui.ecGroup = e.target.value; ui.ecStudentId = ''; render(); });
+  on('ec-student', 'onchange', e=>{ ui.ecStudentId = e.target.value; });
+  on('ec-title', 'oninput', e=>{ ui.ecTitle = e.target.value; });
+  on('ec-subject', 'oninput', e=>{ ui.ecSubject = e.target.value; });
+
+  app.querySelectorAll('[data-ec-mode]').forEach(b=>b.onclick = async ()=>{
+    const nextMode = b.dataset.ecMode;
+    ui.ecScanMode = nextMode;
+    for(const pg of _ecPages){
+      pg.mode = nextMode;
+      try{ await RBExamCopies.refreshPagePreview(pg); }catch(e){}
+    }
+    render();
+  });
+
+  on('ec-open-cam', 'onclick', ()=>{
+    if(_ecCam){ try{ _ecCam.stop(); }catch(e){} _ecCam = null; }
+    _ecCam = RBExamCopies.openLiveScannerOverlay({
+      getPageCount: () => _ecPages.length,
+      getLastThumb: () => _ecPages.length ? _ecPages[_ecPages.length - 1].previewUrl : '',
+      maxPages: RBExamCopies.MAX_PAGES,
+      getScanMode: () => ui.ecScanMode || 'magic',
+      onCapture: async (pg) => {
+        _ecPages.push(pg);
+      },
+      onCropLast: (syncHeader) => {
+        const last = _ecPages[_ecPages.length - 1];
+        if(!last) return;
+        RBExamCopies.openCropEditorOverlay({
+          page: last,
+          onApply: () => { if(syncHeader) syncHeader(); }
+        });
+      },
+      onGallery: () => {
+        _ecCam = null;
+        const gInp = document.getElementById('ec-gallery-inp');
+        if(gInp) gInp.click();
+      },
+      onClose: () => {
+        _ecCam = null;
+        render();
+      },
+      onError: (msg) => {
+        _ecCam = null;
+        showToast(msg || 'Could not open live camera scanner.');
+      }
+    });
+  });
+
+  app.querySelectorAll('[data-ec-crop]').forEach(b=>b.onclick = ()=>{
+    const pg = _ecPages.find(x=>x.id===b.dataset.ecCrop);
+    if(!pg) return;
+    RBExamCopies.openCropEditorOverlay({
+      page: pg,
+      onApply: () => render()
+    });
+  });
+
+  app.querySelectorAll('.ec-photo-inp').forEach(inp=>inp.onchange = async e=>{
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if(!files.length) return;
+    const left = RBExamCopies.MAX_PAGES - _ecPages.length;
+    if(left <= 0) return showToast(`Maximum ${RBExamCopies.MAX_PAGES} pages per PDF. Remove a page or split into Part 1 / Part 2.`);
+    const toRead = files.slice(0, left);
+    showToast(`Scanning ${toRead.length} page${toRead.length>1?'s':''}…`);
+    for(const f of toRead){
+      try{
+        const pg = await RBExamCopies.addPhotoFile(f, ui.ecScanMode || 'magic');
+        _ecPages.push(pg);
+      }catch(err){
+        showToast('Could not read one of the selected photos.');
+      }
+    }
+    render();
+  });
+
+  app.querySelectorAll('[data-ec-rot]').forEach(b=>b.onclick = async ()=>{
+    const pg = _ecPages.find(x=>x.id===b.dataset.ecRot);
+    if(!pg) return;
+    pg.rotation = ((Number(pg.rotation)||0) + 90) % 360;
+    try{ await RBExamCopies.refreshPagePreview(pg); }catch(e){}
+    render();
+  });
+  app.querySelectorAll('[data-ec-up]').forEach(b=>b.onclick = ()=>{
+    const idx = _ecPages.findIndex(x=>x.id===b.dataset.ecUp);
+    if(idx > 0){ const t = _ecPages[idx-1]; _ecPages[idx-1] = _ecPages[idx]; _ecPages[idx] = t; render(); }
+  });
+  app.querySelectorAll('[data-ec-down]').forEach(b=>b.onclick = ()=>{
+    const idx = _ecPages.findIndex(x=>x.id===b.dataset.ecDown);
+    if(idx > -1 && idx < _ecPages.length - 1){ const t = _ecPages[idx+1]; _ecPages[idx+1] = _ecPages[idx]; _ecPages[idx] = t; render(); }
+  });
+  app.querySelectorAll('[data-ec-rm]').forEach(b=>b.onclick = ()=>{
+    _ecPages = _ecPages.filter(x=>x.id!==b.dataset.ecRm);
+    render();
+  });
+
+  on('ec-upload-btn', 'onclick', async ()=>{
+    const stuId = (document.getElementById('ec-student')||{}).value || ui.ecStudentId || '';
+    const title = ((document.getElementById('ec-title')||{}).value || ui.ecTitle || '').trim();
+    const subject = ((document.getElementById('ec-subject')||{}).value || ui.ecSubject || '').trim();
+    ui.ecStudentId = stuId; ui.ecTitle = title; ui.ecSubject = subject;
+    const stu = state.students.find(x=>String(x.id)===String(stuId));
+    if(!stu) return showToast('Select the student whose copy this is.');
+    const assignments = currentAssignments();
+    if(assignments && !assignments.some(a=>String(a.class)===String(stu.class) && String(a.section)===String(stu.section) && (!a.stream || !stu.stream || a.stream===stu.stream))){
+      return showToast('You can only upload exam copies for your assigned classes.');
+    }
+    if(!title) return showToast('Enter a title for this exam copy (e.g. Half Yearly Maths).');
+    if(!_ecPages.length) return showToast('Take or choose at least one copy photo first.');
+
+    ui.ecUploading = true; render();
+    try{
+      const pdfRes = await RBExamCopies.buildExamCopyPdf({
+        pages: _ecPages, student: stu, institute: state.institute || {},
+        title, subject, date: todayStr(), isCoaching: false, loadPdfLib
+      });
+      if(!pdfRes || !pdfRes.ok){
+        return showToast((pdfRes && pdfRes.error) || 'Could not build scanned PDF.');
+      }
+      const id = uid();
+      const fileId = SCHOOL_DOC.id + '_ec_' + id;
+      const safeName = (stu.name + '_' + title).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) + '.pdf';
+      await withTimeout(db.collection('files').doc(fileId).set({
+        schoolId: SCHOOL_DOC.id,
+        studentId: stu.id,
+        kind: 'exam-copy',
+        data: pdfRes.dataUrl
+      }), 25000);
+      if(!Array.isArray(state.examCopies)) state.examCopies = [];
+      state.examCopies.push({
+        id,
+        studentId: stu.id,
+        studentName: stu.name,
+        class: stu.class,
+        stream: stu.stream || '',
+        section: stu.section,
+        title,
+        subject,
+        fileId,
+        fileName: safeName,
+        pageCount: pdfRes.pageCount,
+        sizeKb: pdfRes.sizeKb,
+        uploadedBy: ui.currentUser ? ui.currentUser.username : '',
+        uploadedAt: nowIso()
+      });
+      if(window.RBNotif){
+        pushNotifSafe([RBNotif.makeNotification({
+          type: 'copy',
+          audience: 'both',
+          title: `Exam copy uploaded: ${title}`,
+          body: `${stu.name} (${groupLabel(stu)})${subject ? ' · ' + subject : ''} — ${pdfRes.pageCount} page scanned PDF ready in Exam Result.`,
+          studentId: stu.id,
+          cls: stu.class,
+          stream: stu.stream || '',
+          section: stu.section,
+          refId: id,
+          by: ui.currentUser ? ui.currentUser.username : '',
+          dedupeKey: `copy|${id}|${stu.id}`
+        })]);
+      }
+      _ecPages = []; ui.ecTitle = ''; ui.ecSubject = ''; ui.ecStudentId = '';
+      await saveState(false, { immediate: true });
+      showToast(`Scanned PDF uploaded privately for ${stu.name} (${pdfRes.sizeKb} KB) ✓`);
+    }catch(err){
+      console.error(err);
+      showToast('Could not upload scanned PDF. ' + authMessage(err));
+    } finally {
+      ui.ecUploading = false;
+      render();
+    }
+  });
+
+  app.querySelectorAll('[data-ec-del]').forEach(b=>b.onclick = async ()=>{
+    const id = b.dataset.ecDel;
+    const old = (state.examCopies||[]).find(x=>x.id===id);
+    if(!old || !confirm('Delete this scanned exam copy?')) return;
+    if(old.fileId) db.collection('files').doc(old.fileId).delete().catch(console.error);
+    state.examCopies = (state.examCopies||[]).filter(x=>x.id!==id);
+    await saveState(false, { immediate: true });
+    render();
+  });
 }
 </script>
 <!-- v9 coaching end -->
